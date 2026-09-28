@@ -1,8 +1,2 @@
-# Голос. Не faster-whisper.
-# Якщо на macOS 12 збірка падає — візьми точні рядки whisper/torch/numpy
-# з car-wheel-bot/requirements.txt і став так:
-#   pip install --no-build-isolation -r requirements-voice.txt
-openai-whisper==20240930
-numpy>=1.24,<2
-torch>=2.1,<2.6
-setuptools>=69,<81
+# Швидкий голос. Колесо CTranslate2, без окремого torch.
+faster-whisper>=1.1.0,<2

@@ -41,10 +41,17 @@ def evaluate() -> tuple[list[str], bool]:
     else:
         lines.append("УВАГА    ffmpeg немає — голос не розпізнається, текст працює")
 
-    if importlib.util.find_spec("whisper"):
-        lines.append(f"OK       openai-whisper, модель {config.WHISPER_MODEL}")
+    if config.WHISPER_ENGINE == "faster":
+        if importlib.util.find_spec("faster_whisper"):
+            lines.append(
+                f"OK       faster-whisper {config.WHISPER_MODEL}, device={config.WHISPER_DEVICE}, beam={config.WHISPER_BEAM_SIZE}"
+            )
+        else:
+            lines.append("УВАГА    faster-whisper не встановлено — pip install -r requirements-voice.txt")
+    elif importlib.util.find_spec("whisper"):
+        lines.append(f"УВАГА    openai-whisper {config.WHISPER_MODEL} — на CPU може йти хвилини")
     else:
-        lines.append("УВАГА    openai-whisper не встановлено — див. VOICE.md")
+        lines.append("УВАГА    голосовий рушій не встановлено — див. VOICE.md")
 
     if config.sheets_enabled():
         if os.path.isfile(config.GOOGLE_CREDENTIALS_FILE):

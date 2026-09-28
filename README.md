@@ -43,7 +43,7 @@ python -m pytest
 2. Дізнайся свій Telegram user id (наприклад через [@userinfobot](https://t.me/userinfobot)) і впиши `ALLOWED_USER_IDS`. Поки список порожній, бот мовчить навмисно.
 3. За потреби зміни `TZ` (зараз `Europe/Berlin`). Від неї залежить «сьогодні» і «вчора».
 4. Запусти `python bot.py`. Текстом уже можна: `70 євро топливо Туарег, особисті готівка` → кнопки → `/balance`.
-5. Голос: постав `ffmpeg` і `pip install --no-build-isolation -r requirements-voice.txt`. Деталі і macOS 12 — у `VOICE.md`. Якщо піни не стануть, візьми точні рядки whisper/torch/numpy зі свого `car-wheel-bot`.
+5. Голос: постав `ffmpeg` і `pip install -r requirements-voice.txt`. Рушій — faster-whisper, модель `base`. Деталі й чому старий Whisper ішов хвилинами — у `VOICE.md`.
 6. Складні фрази на кшталт «сьогодні заправив Туарег…»: додай `GEMINI_API_KEY` (той самий ключ, що в складі, можна). Модель — `GEMINI_MODEL`. Без ключа лишається локальний розбір коротких фраз.
 7. Свої авто без Gemini допиши в `CAR_ALIASES` у `nlp_finance.py`.
 8. Таблиця — лише якщо потрібне дзеркало:

@@ -33,7 +33,13 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_USER_IDS = _csv_ints("ALLOWED_USER_IDS") if os.getenv("ALLOWED_USER_IDS", "").strip() else []
 VOICE_CHAT_IDS = _csv_ints("VOICE_CHAT_IDS") if os.getenv("VOICE_CHAT_IDS", "").strip() else []
 
+# faster = CTranslate2, секунди на коротку фразу. openai = старий PyTorch, на CPU може йти хвилини.
+WHISPER_ENGINE = os.getenv("WHISPER_ENGINE", "faster").strip().lower() or "faster"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto").strip().lower() or "auto"
+WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "auto").strip().lower() or "auto"
+WHISPER_BEAM_SIZE = max(1, _int("WHISPER_BEAM_SIZE", 1))
+WHISPER_CPU_THREADS = _int("WHISPER_CPU_THREADS", 0)
 TZ = os.getenv("TZ", "Europe/Berlin").strip() or "Europe/Berlin"
 DB_PATH = os.getenv("DB_PATH", "data/finance.db").strip() or "data/finance.db"
 

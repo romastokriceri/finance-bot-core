@@ -27,6 +27,7 @@ from doctor import evaluate
 from models import ParsedOp, problems
 from nlp_finance import parse_transcript
 from present import format_balances, format_missing, format_month, format_preview, format_recent, format_row_short
+import voice_pipeline
 from voice_pipeline import VoiceError, transcribe_file_id
 
 log = logging.getLogger(__name__)
@@ -104,6 +105,16 @@ async def _post_init(app: Application) -> None:
         ]
     )
     log.info("база %s", config.DB_PATH)
+    asyncio.create_task(_warm_voice())
+
+
+async def _warm_voice() -> None:
+    try:
+        await asyncio.to_thread(voice_pipeline.warmup)
+    except VoiceError as exc:
+        log.warning("%s", exc)
+    except Exception:
+        log.exception("не вдалося прогріти голос")
 
 
 async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

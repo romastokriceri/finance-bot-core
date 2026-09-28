@@ -1,30 +1,45 @@
-# Голос (Whisper)
+# Голос
 
-Пайплайн: Telegram ogg → `ffmpeg` (16 kHz, моно, wav) → один процес `openai-whisper`.
-Модель вантажиться один раз і розпізнає під lock, у фоновому потоці, щоб не стопорити polling.
+Пайплайн: Telegram ogg → `ffmpeg` (16 kHz, моно) → **faster-whisper**.
+Модель вантажиться один раз під час старту бота і далі сидить у пам'яті.
 
-Текст у боті працює без цього файла. Голос — ні.
+`openai-whisper` зі складу на процесорі для кількох секунд аудіо легко йде в хвилини: PyTorch, велика модель (`medium` / `large`) і перебір варіантів тексту. Тут за замовчуванням інший рушій, модель `base`, один прохід (`beam=1`) і int8 на CPU. Після першого завантаження коротка фраза має бути близько секунди, не чотирьох хвилин.
+
+Текст у боті працює і без цього пакета.
 
 ## Що поставити
 
 1. `ffmpeg` у PATH.
    - Windows: `winget install Gyan.FFmpeg`
    - macOS: `brew install ffmpeg`
-2. Окреме оточення і:
+2. У оточенні бота:
 
 ```bash
-pip install --no-build-isolation -r requirements-voice.txt
+pip install -r requirements-voice.txt
 ```
 
-## macOS 12 + Python 3.9
+3. У `.env`:
 
-Так само, як у складі `car-wheel-bot`:
+```
+WHISPER_ENGINE=faster
+WHISPER_MODEL=base
+WHISPER_DEVICE=auto
+WHISPER_COMPUTE_TYPE=auto
+WHISPER_BEAM_SIZE=1
+```
 
-- пакет `openai-whisper==20240930`, не `faster-whisper`
-- `numpy<2`
-- `torch` у вузькому діапазоні, який уже зібраний у тебе локально
-- `pip install --no-build-isolation`
+`auto` бере відеокарту NVIDIA, якщо вона є, інакше процесор. Перший запуск скачає модель `base` (близько 150 МБ) у кеш Hugging Face.
 
-Якщо піни з `requirements-voice.txt` не стають, скопіюй рядки `whisper` / `torch` / `numpy` / `setuptools` зі свого `car-wheel-bot/requirements.txt` і нотатки з `VOICE.md` того репозиторію. Цей каркас зібраний за описом, без копії тих файлів.
+Якщо `base` плутає українську, російську і німецьку, постав `WHISPER_MODEL=small`. `medium` і `large` на CPU знову стають повільними.
 
-`WHISPER_MODEL` за замовчуванням `base`. Перший голос скачає модель у кеш Whisper (`~/.cache/whisper`).
+Перевірка на готовому файлі:
+
+```bash
+python voice_pipeline.py sample.wav
+```
+
+У логах буде рядок `розпізнано за … с`.
+
+## Старий рушій
+
+`WHISPER_ENGINE=openai` і `pip install --no-build-isolation -r requirements-voice-openai.txt` — це шлях як у `car-wheel-bot` (macOS 12, Python 3.9, без faster-whisper). На звичайному ноутбуці він і дає ті кілька хвилин на коротку фразу.

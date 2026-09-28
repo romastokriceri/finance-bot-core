@@ -9,7 +9,7 @@ from doctor import evaluate
 from models import ParsedOp, problems
 from nlp_finance import extract_json, parse_heuristic, parse_transcript, parsed_from_llm_json
 from present import format_balances, format_money, format_month, format_preview, format_sheet_date
-from voice_pipeline import ffmpeg_cmd
+from voice_pipeline import cpu_threads, ffmpeg_cmd, resolve_compute_type, resolve_device
 
 
 TODAY = date(2026, 9, 28)
@@ -323,6 +323,17 @@ def test_mirror_off_and_doctor(monkeypatch):
 
 def test_ffmpeg_command():
     assert ffmpeg_cmd("a.ogg", "a.wav") == ["ffmpeg", "-y", "-i", "a.ogg", "-ar", "16000", "-ac", "1", "a.wav"]
+
+
+def test_whisper_speed_defaults():
+    assert resolve_device("auto", 0) == "cpu"
+    assert resolve_device("auto", 1) == "cuda"
+    assert resolve_device("cpu", 2) == "cpu"
+    assert resolve_compute_type("auto", "cpu") == "int8"
+    assert resolve_compute_type("auto", "cuda") == "float16"
+    assert resolve_compute_type("int8_float32", "cpu") == "int8_float32"
+    assert cpu_threads(4) == 4
+    assert 1 <= cpu_threads(0) <= 8
 
 
 def test_backdated_preview_shows_date():
