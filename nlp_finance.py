@@ -1,10 +1,12 @@
-"""Фраза → операція. Gemini, якщо є ключ; інакше локальний розбір UK/RU/DE."""
+"""Фраза → операція. OpenRouter або Gemini, якщо є ключ; інакше локальний розбір UK/RU/DE."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+import urllib.error
+import urllib.request
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -137,14 +139,28 @@ _TRANSFER_WORD = re.compile(
     re.IGNORECASE,
 )
 _INCOME_WORD = re.compile(
-    r"(дохід|доход|зарплат|gehalt|einnahme|отримав|получил|прийшл|income)",
+    r"(дохід|доход|приход|зарплат|заработ|зараб|зароб|gehalt|einnahme|отримав|отриман|получил|пришл|поступ|пополн|поповн|вируч|выруч|income)",
     re.IGNORECASE,
 )
-_EXPENSE_WORD = re.compile(r"(витрат|расход|потрат|ausgabe|expense)", re.IGNORECASE)
+_EXPENSE_WORD = re.compile(
+    r"(витрат|расход|потрат|покуп|купил|купила|оплатил|оплати|списан|платеж|ausgabe|expense)",
+    re.IGNORECASE,
+)
+_OPENING_WORD = re.compile(
+    r"(opening|начальн|стартов|початков|остаток на старт|стартовий залишок)",
+    re.IGNORECASE,
+)
 _PERSONAL = re.compile(r"(особист|личн|personal|privat)", re.IGNORECASE)
-_WORK = re.compile(r"(робоч|работ|work|arbeit|фірм|фирм|бізнес|бизнес|firma)", re.IGNORECASE)
-_CASH = re.compile(r"(готів|налич|налом|налкою|bargeld|\bcash\b|\bbar\b|\bкеш\b)", re.IGNORECASE)
-_BANK = re.compile(r"(безгот|картк|картою|карткою|карту|картці|\bбанк|\bkonto\b|karte)", re.IGNORECASE)
+# Do not use the broad Russian root "работ": it is also inside "заработал".
+_WORK = re.compile(r"(робоч|рабоч|work|arbeit|фірм|фирм|бізнес|бизнес|firma)", re.IGNORECASE)
+_CASH = re.compile(
+    r"(готів|налич|налом|налкою|\bнал\b|касс|каса|bargeld|\bcash\b|\bbar\b|\bкеш\b)",
+    re.IGNORECASE,
+)
+_BANK = re.compile(
+    r"(безгот|безнал|карт|картою|карткою|карту|картці|\bбанк|\bсч[её]т|\bрахунок|\bkonto\b|karte)",
+    re.IGNORECASE,
+)
 _SPLIT = re.compile(
     r"(?:^|[\s,])(?:з|із|с|from|von)\s+(.+?)\s+(?:на|to|auf)\s+(.+)$",
     re.IGNORECASE,
@@ -188,19 +204,61 @@ _TYPE_ALIASES = {
     "переказ": "transfer",
     "перевод": "transfer",
     "überweisung": "transfer",
+    "opening": "opening",
+    "приход": "income",
+    "заработал": "income",
+    "заработок": "income",
+    "начальный остаток": "opening",
+    "начальный_остаток": "opening",
+    "початковий залишок": "opening",
+    "початковий_залишок": "opening",
 }
 
 
 def parse_transcript(text: str, today: date) -> ParsedOp:
     raw = " ".join(text.split())
-    if config.GEMINI_API_KEY:
+    if config.OPENROUTER_API_KEY:
+        try:
+            op = parse_with_openrouter(raw, today)
+            op.raw_transcript = raw
+            return finalize(_guard_llm_result(op, raw, today))
+        except Exception:
+            log.exception("OpenRouter не розібрав фразу, переходжу на локальний розбір")
+    elif config.GEMINI_API_KEY:
         try:
             op = parse_with_gemini(raw, today)
             op.raw_transcript = raw
-            return finalize(op)
+            return finalize(_guard_llm_result(op, raw, today))
         except Exception:
             log.exception("Gemini не розібрав фразу, переходжу на локальний розбір")
     return finalize(parse_heuristic(raw, today))
+
+
+def parse_with_openrouter(text: str, today: date) -> ParsedOp:
+    body = json.dumps(
+        {
+            "model": config.OPENROUTER_MODEL,
+            "temperature": 0.1,
+            "messages": [{"role": "user", "content": _gemini_prompt(text, today)}],
+        }
+    ).encode()
+    request = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"OpenRouter {exc.code}: {detail}") from exc
+    content = payload["choices"][0]["message"]["content"]
+    return parsed_from_llm_json(extract_json(content or ""), text, today)
 
 
 def parse_with_gemini(text: str, today: date) -> ParsedOp:
@@ -225,9 +283,9 @@ def _gemini_prompt(text: str, today: date) -> str:
         "Розбери фразу особистого фін обліку. Мови: українська, російська, німецька.\n"
         f"Сьогодні: {today.isoformat()}. «вчора» і «сьогодні» рахуй від цієї дати.\n"
         f"Рахунки (id): {accounts}.\n"
-        "personal = особисті, work = робочі; cash = готівка/bar, bank = картка/безготівка.\n"
+        "personal = особисті/личные, work = робочі/рабочие; cash = готівка/наличные/касса, bank = картка/карта/безготівка/безнал.\n"
         f"Категорії (id): {categories}. Якщо неясно — other. Для переказу category = null.\n"
-        "type: expense | income | transfer.\n"
+        "type: expense | income | transfer | opening. Приход, заработал, получил = income; начальный остаток = opening.\n"
         "Для expense/income заповни account, from_account і to_account = null.\n"
         "Для transfer заповни from_account і to_account, account = null.\n"
         "currency лише EUR. Якщо валюта інша — все одно поверни її код і amount як число у тій валюті.\n"
@@ -287,10 +345,11 @@ def parsed_from_llm_json(data: dict, transcript: str, today: date) -> ParsedOp:
         confidence=_confidence(data.get("confidence")),
         raw_transcript=transcript,
         currency=currency,
+        amount_count=_amount_count(fold(transcript)),
     )
 
 
-def parse_heuristic(text: str, today: date) -> ParsedOp:
+def parse_heuristic(text: str, today: date, *, forced_type: str | None = None) -> ParsedOp:
     raw = " ".join(text.split())
     folded = fold(raw)
     amount = pick_amount(folded)
@@ -298,7 +357,11 @@ def parse_heuristic(text: str, today: date) -> ParsedOp:
     car = find_car(folded)
     category = find_category(folded)
     kind, account, src, dst = find_flow(folded)
-    if kind != "transfer" and category is None:
+    if forced_type:
+        kind = forced_type
+        account = resolve_account(folded)
+        src = dst = None
+    if kind in {"expense", "income"} and category is None:
         category = "other"
     if kind == "income" and category == "other" and _INCOME_WORD.search(folded) and re.search(r"зарплат|gehalt", folded):
         category = "salary"
@@ -309,6 +372,8 @@ def parse_heuristic(text: str, today: date) -> ParsedOp:
         score += 0.2
     if explicit_ccy and currency == "EUR":
         score += 0.15
+    if kind != "unknown":
+        score += 0.1
     if category and category != "other":
         score += 0.2
     if kind == "transfer" and src and dst:
@@ -330,7 +395,29 @@ def parse_heuristic(text: str, today: date) -> ParsedOp:
         confidence=min(score, 0.95),
         raw_transcript=raw,
         currency=currency,
+        amount_count=_amount_count(folded),
     )
+
+
+def parse_opening(text: str, today: date) -> ParsedOp:
+    """Parse one explicit starting balance; it is never inferred from a normal phrase."""
+    return finalize(parse_heuristic(text, today, forced_type="opening"))
+
+
+def _guard_llm_result(op: ParsedOp, transcript: str, today: date) -> ParsedOp:
+    """Keep an LLM from inventing a default type or overriding clear account words."""
+    local = parse_heuristic(transcript, today)
+    if local.type in {"expense", "income", "transfer", "opening"}:
+        op.type = local.type
+    else:
+        op.type = "unknown"
+    if local.type in {"expense", "income"}:
+        op.account = local.account
+    if local.type == "transfer":
+        op.from_account = local.from_account
+        op.to_account = local.to_account
+    op.amount_count = local.amount_count
+    return op
 
 
 def finalize(op: ParsedOp) -> ParsedOp:
@@ -338,6 +425,10 @@ def finalize(op: ParsedOp) -> ParsedOp:
         op.category = "other"
     if op.type == "transfer":
         op.account = None
+        op.category = None
+    elif op.type == "opening":
+        op.from_account = None
+        op.to_account = None
         op.category = None
     elif op.type in {"expense", "income"}:
         op.from_account = None
@@ -419,9 +510,13 @@ def find_flow(text: str) -> tuple[str, str | None, str | None, str | None]:
     transfer = bool(_TRANSFER_WORD.search(text)) or (left is not None and right is not None)
     if transfer:
         return "transfer", None, left, right
+    if _OPENING_WORD.search(text):
+        return "opening", resolve_account(text), None, None
     if _INCOME_WORD.search(text) and not _EXPENSE_WORD.search(text):
         return "income", resolve_account(text), None, None
-    return "expense", resolve_account(text), None, None
+    if _EXPENSE_WORD.search(text):
+        return "expense", resolve_account(text), None, None
+    return "unknown", resolve_account(text), None, None
 
 
 def resolve_account(text: str | None) -> str | None:
@@ -446,7 +541,18 @@ def canonical_account(value: object) -> str | None:
         return None
     if key in ACCOUNTS:
         return key
-    return _ACCOUNT_ALIASES.get(key)
+    alias = _ACCOUNT_ALIASES.get(key)
+    if alias:
+        return alias
+    return resolve_account(key.replace("_", " "))
+
+
+def _amount_count(text: str) -> int:
+    masked = _DATE.sub(" ", text)
+    digit_count = len(_digit_hits(masked))
+    if digit_count:
+        return digit_count
+    return len(_word_amounts(masked))
 
 
 def pick_amount(text: str) -> Decimal | None:

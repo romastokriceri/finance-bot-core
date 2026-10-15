@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS operations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
     occurred_on TEXT NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('expense', 'income', 'transfer')),
+    type TEXT NOT NULL CHECK (type IN ('expense', 'income', 'transfer', 'opening')),
     amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
     category TEXT,
     car TEXT,
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS operations (
     status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'void')),
     CHECK (
         (
-            type IN ('expense', 'income')
+            type IN ('expense', 'income', 'opening')
             AND account IS NOT NULL
             AND from_account IS NULL
             AND to_account IS NULL
@@ -42,6 +42,18 @@ CREATE TABLE IF NOT EXISTS operations (
     )
 );
 CREATE INDEX IF NOT EXISTS idx_operations_occurred ON operations (occurred_on, status);
+CREATE TABLE IF NOT EXISTS bot_users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    lang TEXT NOT NULL DEFAULT 'ru'
+);
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -61,9 +73,78 @@ def init_db(path: str | None = None) -> None:
     conn = connect(target)
     try:
         conn.executescript(SCHEMA)
+        _migrate_opening_type(conn)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_users)")}
+        if "lang" not in columns:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN lang TEXT NOT NULL DEFAULT 'ru'")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        base = conn.execute("SELECT value FROM app_state WHERE key = 'lang_base'").fetchone()
+        if base is None:
+            conn.execute("UPDATE bot_users SET lang = 'ru'")
+            conn.execute("INSERT INTO app_state (key, value) VALUES ('lang_base', 'ru')")
         conn.commit()
     finally:
         conn.close()
+
+
+def _migrate_opening_type(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'operations'"
+    ).fetchone()
+    if row is None or "opening" in (row[0] or "").lower():
+        return
+    conn.execute("ALTER TABLE operations RENAME TO operations_legacy")
+    conn.execute(
+        """
+        CREATE TABLE operations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            occurred_on TEXT NOT NULL,
+            type TEXT NOT NULL CHECK (type IN ('expense', 'income', 'transfer', 'opening')),
+            amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+            category TEXT,
+            car TEXT,
+            account TEXT,
+            from_account TEXT,
+            to_account TEXT,
+            note TEXT,
+            raw_transcript TEXT,
+            status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'void')),
+            CHECK (
+                (
+                    type IN ('expense', 'income', 'opening')
+                    AND account IS NOT NULL
+                    AND from_account IS NULL
+                    AND to_account IS NULL
+                )
+                OR (
+                    type = 'transfer'
+                    AND account IS NULL
+                    AND from_account IS NOT NULL
+                    AND to_account IS NOT NULL
+                    AND from_account != to_account
+                )
+            )
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO operations
+        SELECT id, created_at, occurred_on, type, amount_cents, category, car,
+               account, from_account, to_account, note, raw_transcript, status
+        FROM operations_legacy
+        """
+    )
+    conn.execute("DROP TABLE operations_legacy")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_operations_occurred ON operations (occurred_on, status)")
 
 
 def _run(path: str, fn: Callable[[sqlite3.Connection], object]) -> object:
@@ -80,6 +161,135 @@ def _run(path: str, fn: Callable[[sqlite3.Connection], object]) -> object:
         conn.close()
 
 
+def touch_user(
+    path: str,
+    user_id: int,
+    username: str | None,
+    first_name: str | None,
+    *,
+    seen_at: str | None = None,
+) -> None:
+    stamp = seen_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def write(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            INSERT INTO bot_users (user_id, username, first_name, first_seen, last_seen, lang)
+            VALUES (?, ?, ?, ?, ?, 'ru')
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                first_name = excluded.first_name,
+                last_seen = excluded.last_seen
+            """,
+            (user_id, username, first_name, stamp, stamp),
+        )
+
+    _run(path, write)
+
+
+def list_users(path: str) -> list[dict]:
+    def read(conn: sqlite3.Connection) -> list[dict]:
+        rows = conn.execute(
+            "SELECT * FROM bot_users ORDER BY last_seen DESC, user_id DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    return _run(path, read)  # type: ignore[return-value]
+
+
+def user_lang(path: str, user_id: int) -> str:
+    def read(conn: sqlite3.Connection) -> str:
+        found = conn.execute("SELECT lang FROM bot_users WHERE user_id = ?", (user_id,)).fetchone()
+        if found is None:
+            return "ru"
+        lang = found["lang"] or "ru"
+        return lang if lang in {"uk", "ru"} else "ru"
+
+    return _run(path, read)  # type: ignore[return-value]
+
+
+def set_lang(path: str, user_id: int, lang: str) -> None:
+    if lang not in {"uk", "ru"}:
+        raise ValueError("невідома мова")
+
+    def write(conn: sqlite3.Connection) -> None:
+        cur = conn.execute("UPDATE bot_users SET lang = ? WHERE user_id = ?", (lang, user_id))
+        if cur.rowcount:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn.execute(
+            """
+            INSERT INTO bot_users (user_id, username, first_name, first_seen, last_seen, lang)
+            VALUES (?, NULL, NULL, ?, ?, ?)
+            """,
+            (user_id, stamp, stamp, lang),
+        )
+
+    _run(path, write)
+
+
+def customer(path: str) -> dict | None:
+    def read(conn: sqlite3.Connection) -> dict | None:
+        rows = conn.execute(
+            "SELECT key, value FROM app_state WHERE key LIKE 'customer_%'"
+        ).fetchall()
+        data = {row["key"]: row["value"] for row in rows}
+        raw_id = data.get("customer_user_id")
+        raw_chat = data.get("customer_chat_id")
+        if not raw_id or not raw_chat:
+            return None
+        return {
+            "user_id": int(raw_id),
+            "chat_id": int(raw_chat),
+            "username": data.get("customer_username") or "",
+            "first_name": data.get("customer_name") or "",
+        }
+
+    return _run(path, read)  # type: ignore[return-value]
+
+
+def bind_customer(
+    path: str,
+    user_id: int,
+    chat_id: int,
+    username: str | None,
+    first_name: str | None,
+) -> str:
+    """bound — записали зараз, same — це вже він, taken — слот зайнятий іншим."""
+
+    def write(conn: sqlite3.Connection) -> str:
+        current = conn.execute(
+            "SELECT value FROM app_state WHERE key = 'customer_user_id'"
+        ).fetchone()
+        if current is not None and int(current["value"]) != user_id:
+            return "taken"
+        state = "same" if current is not None else "bound"
+        values = {
+            "customer_user_id": str(user_id),
+            "customer_chat_id": str(chat_id),
+            "customer_username": username or "",
+            "customer_name": first_name or "",
+        }
+        for key, value in values.items():
+            conn.execute(
+                """
+                INSERT INTO app_state (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+        return state
+
+    return _run(path, write)  # type: ignore[return-value]
+
+
+def clear_customer(path: str) -> None:
+    def write(conn: sqlite3.Connection) -> None:
+        conn.execute("DELETE FROM app_state WHERE key LIKE 'customer_%'")
+
+    _run(path, write)
+
+
 def _row(conn: sqlite3.Connection, op_id: int) -> dict | None:
     found = conn.execute("SELECT * FROM operations WHERE id = ?", (op_id,)).fetchone()
     return dict(found) if found else None
@@ -87,7 +297,7 @@ def _row(conn: sqlite3.Connection, op_id: int) -> dict | None:
 
 def _check_accounts(op: dict) -> None:
     kind = op["type"]
-    if kind in {"expense", "income"}:
+    if kind in {"expense", "income", "opening"}:
         if op.get("account") not in ACCOUNTS:
             raise ValueError("невідомий рахунок")
     elif kind == "transfer":
@@ -233,7 +443,7 @@ def _apply(totals: dict[str, int], op: dict) -> None:
     amount = int(op["amount_cents"])
     if op["type"] == "expense":
         totals[op["account"]] -= amount
-    elif op["type"] == "income":
+    elif op["type"] in {"income", "opening"}:
         totals[op["account"]] += amount
     elif op["type"] == "transfer":
         totals[op["from_account"]] -= amount
@@ -284,6 +494,8 @@ def month_summary(path: str, year: int, month: int) -> dict:
         }
         for raw in rows:
             row = dict(raw)
+            if row["type"] == "opening":
+                continue
             summary["count"] += 1
             amount = int(row["amount_cents"])
             if row["type"] == "expense":

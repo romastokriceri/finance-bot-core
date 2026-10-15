@@ -21,12 +21,13 @@ Google Sheets лише дзеркало. Таблицю руками для ко
 ## Операція
 
 `id`, `created_at` (коли записали, UTC), `occurred_on` (дата події, локальний день),
-`type` (`expense` / `income` / `transfer`), `amount_cents`, `category`, `car`,
+`type` (`expense` / `income` / `transfer` / `opening`), `amount_cents`, `category`, `car`,
 `account` (витрата/дохід), `from_account` + `to_account` (переказ),
 `note`, `raw_transcript`, `status` (`confirmed` / `void`).
 
 Баланс рахується з журналу. Скасування не стирає рядок, а ставить `void`.
 Переказ — один рядок: мінус з одного рахунку, плюс на інший.
+`opening` додає стартовий залишок до балансу, але не входить у `/month`.
 
 Валюта v1: лише євро.
 
@@ -42,7 +43,7 @@ Google Sheets лише дзеркало. Таблицю руками для ко
 
 ## Команди
 
-`/balance`, `/month`, `/month 2026-09`, `/recent`, `/last`, `/undo`, `/void 12`, `/edit 12`, `/cancel`.
+`/balance`, `/month`, `/month 2026-09`, `/recent`, `/last`, `/undo`, `/void 12`, `/edit 12`, `/init`, `/cancel`.
 
 Доступ лише з `ALLOWED_USER_IDS`.
 

@@ -36,6 +36,7 @@ TYPE_LABELS = {
     "expense": "Витрата",
     "income": "Дохід",
     "transfer": "Переказ",
+    "opening": "Початковий залишок",
 }
 
 
@@ -53,6 +54,7 @@ class ParsedOp:
     confidence: float = 0.0
     raw_transcript: str = ""
     currency: str = "EUR"
+    amount_count: int = 1
 
     def to_db(self) -> dict:
         if self.occurred_on is None:
@@ -80,9 +82,11 @@ def problems(op: ParsedOp) -> list[str]:
         missing.append("немає суми")
     elif op.amount_cents > 100_000_000_00:
         missing.append("завелика сума, напиши її цифрами")
+    if op.amount_count > 1:
+        missing.append("у повідомленні кілька сум: надішли кожну операцію окремо або використай /init")
     if op.type not in TYPE_LABELS:
         missing.append("незрозуміло: витрата, дохід чи переказ")
-    if op.type in {"expense", "income"} and op.account not in ACCOUNTS:
+    if op.type in {"expense", "income", "opening"} and op.account not in ACCOUNTS:
         missing.append("немає рахунку: особисті/робочі і готівка/картка")
     if op.type == "transfer":
         if op.from_account not in ACCOUNTS or op.to_account not in ACCOUNTS:

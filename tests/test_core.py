@@ -1,13 +1,16 @@
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
+import bot
 import config
 import db
 import sheets_mirror
+import voice_pipeline
 from doctor import evaluate
 from models import ParsedOp, problems
-from nlp_finance import extract_json, parse_heuristic, parse_transcript, parsed_from_llm_json
+from nlp_finance import extract_json, parse_heuristic, parse_opening, parse_transcript, parsed_from_llm_json
 from present import format_balances, format_money, format_month, format_preview, format_sheet_date
 from voice_pipeline import cpu_threads, ffmpeg_cmd, resolve_compute_type, resolve_device
 
@@ -33,7 +36,7 @@ def _op(**kwargs) -> dict:
 
 
 def test_preview_matches_spec_layout():
-    op = parse_heuristic("70 євро топливо туарєг готівка особисті", TODAY)
+    op = parse_heuristic("витрата 70 євро топливо туарєг готівка особисті", TODAY)
     assert problems(op) == []
     assert op.amount_cents == 7000
     assert op.category == "fuel"
@@ -54,7 +57,7 @@ def test_money_and_sheet_date():
 
 
 def test_word_amounts_and_dates():
-    seventy = parse_heuristic("сімдесят євро бензин", TODAY)
+    seventy = parse_heuristic("витрата сімдесят євро бензин", TODAY)
     assert seventy.amount_cents == 7000
     assert seventy.category == "fuel"
     assert seventy.account is None
@@ -117,11 +120,60 @@ def test_transfer_income_and_foreign_currency():
     no_amount = parse_heuristic("один раз кава", TODAY)
     assert no_amount.amount_cents == 0
 
-    machine = parse_heuristic("70 євро на машину особисті готівка", TODAY)
+    machine = parse_heuristic("витрата 70 євро на машину особисті готівка", TODAY)
     assert machine.category == "other"
 
     tires = parse_heuristic("70 євро шини особисті готівка", TODAY)
     assert tires.category == "parts"
+
+
+def test_parser_never_guesses_type_or_account():
+    vague = parse_heuristic("70 евро топливо личные наличные", TODAY)
+    assert vague.type == "unknown"
+    assert vague.account == "personal_cash"
+    assert any("витрата" in item for item in problems(vague))
+
+    incoming = parse_heuristic("Приход 7000 евро наличными в рабочую кассу", TODAY)
+    assert incoming.type == "income"
+    assert incoming.account == "work_cash"
+
+    earned = parse_heuristic("заработал 20 евро, положу в личные деньги нал", TODAY)
+    assert earned.type == "income"
+    assert earned.account == "personal_cash"
+
+    card = parse_heuristic("расход 70 евро безнал рабочий", TODAY)
+    assert card.account == "work_bank"
+
+    ambiguous_account = parse_heuristic("расход 7000 рабочие", TODAY)
+    assert ambiguous_account.account is None
+    assert any("рахунку" in item for item in problems(ambiguous_account))
+
+
+def test_opening_is_balance_only(tmp_path):
+    path = str(tmp_path / "finance.db")
+    opening = parse_opening("7000 рабочая касса", TODAY)
+    assert opening.type == "opening"
+    assert opening.account == "work_cash"
+    assert problems(opening) == []
+    db.add_operation(path, opening.to_db())
+    assert db.balances(path)["work_cash"] == 700000
+    assert db.month_summary(path, TODAY.year, TODAY.month)["count"] == 0
+
+
+def test_opening_keyboard_has_all_accounts():
+    keyboard = bot._init_keyboard("uk")
+    callbacks = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert callbacks == [
+        "fin:init:personal_cash",
+        "fin:init:personal_bank",
+        "fin:init:work_cash",
+        "fin:init:work_bank",
+        "fin:init:cancel",
+    ]
 
 
 def test_llm_payload_and_fallback(monkeypatch):
@@ -306,6 +358,49 @@ def test_sheet_row_guard():
     assert row[4] == "Топливо"
 
 
+def test_russian_language(tmp_path):
+    op = parse_heuristic("расход 70 евро топливо личные наличные", TODAY)
+    assert problems(op) == []
+    assert op.account == "personal_cash"
+    text = format_preview(op, today=TODAY, lang="ru")
+    assert text.splitlines()[0] == "🔴 Расход — 70 €"
+    assert "👤 Личные · 💵 Наличные" in text
+    assert "Сентябрь" in format_month(2026, 9, {"count": 0}, "ru")
+
+    path = str(tmp_path / "finance.db")
+    db.touch_user(path, 7, "roma", "Роман", seen_at="2026-09-29T08:00:00Z")
+    assert db.user_lang(path, 7) == "ru"
+    db.set_lang(path, 7, "uk")
+    db.touch_user(path, 7, "roma", "Роман", seen_at="2026-09-29T09:00:00Z")
+    assert db.user_lang(path, 7) == "uk"
+    assert db.bind_customer(path, 5, 5, "client", "Клієнт") == "bound"
+    assert db.bind_customer(path, 9, 9, "other", "Інший") == "taken"
+    assert db.customer(path)["user_id"] == 5
+    assert db.customer(path)["chat_id"] == 5
+    db.clear_customer(path)
+    assert db.customer(path) is None
+
+
+def test_access_and_active_users(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "OWNER_USER_ID", 1)
+    monkeypatch.setattr(config, "ALLOWED_USER_IDS", [99])
+    assert config.user_allowed(1)
+    assert not config.user_allowed(99)
+    assert config.access_configured()
+
+    monkeypatch.setattr(config, "OWNER_USER_ID", 0)
+    assert not config.access_configured()
+
+    path = str(tmp_path / "finance.db")
+    db.touch_user(path, 7, "roma", "Роман", seen_at="2026-09-29T08:00:00Z")
+    db.touch_user(path, 7, "roma", "Роман", seen_at="2026-09-29T09:00:00Z")
+    db.touch_user(path, 8, None, "Ann", seen_at="2026-09-29T08:30:00Z")
+    rows = db.list_users(path)
+    assert [row["user_id"] for row in rows] == [7, 8]
+    assert rows[0]["last_seen"] == "2026-09-29T09:00:00Z"
+    assert rows[0]["first_seen"] == "2026-09-29T08:00:00Z"
+
+
 def test_mirror_off_and_doctor(monkeypatch):
     monkeypatch.setattr(config, "GOOGLE_SHEETS_ID", "")
     sheets_mirror.mirror_upsert({"id": 1})
@@ -334,6 +429,31 @@ def test_whisper_speed_defaults():
     assert resolve_compute_type("int8_float32", "cpu") == "int8_float32"
     assert cpu_threads(4) == 4
     assert 1 <= cpu_threads(0) <= 8
+
+
+def test_voice_quality_decode_uses_auto_language_and_keeps_word_boundaries(monkeypatch):
+    calls = {}
+
+    class FakeModel:
+        def transcribe(self, path, **kwargs):
+            calls.update(kwargs)
+            return iter(
+                [
+                    SimpleNamespace(text=" витрата"),
+                    SimpleNamespace(text=" 70 євро "),
+                ]
+            ), SimpleNamespace(language="uk", language_probability=0.94)
+
+    monkeypatch.setattr(voice_pipeline, "_model", FakeModel())
+    monkeypatch.setattr(config, "WHISPER_ENGINE", "faster")
+    monkeypatch.setattr(config, "WHISPER_LANGUAGE", "auto")
+    monkeypatch.setattr(config, "WHISPER_BEAM_SIZE", 5)
+
+    assert voice_pipeline.transcribe_wav("fake.wav") == "витрата 70 євро"
+    assert calls["language"] is None
+    assert calls["beam_size"] == 5
+    assert calls["initial_prompt"]
+    assert calls["vad_parameters"]["min_silence_duration_ms"] == 500
 
 
 def test_backdated_preview_shows_date():

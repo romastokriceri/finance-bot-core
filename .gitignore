@@ -8,6 +8,7 @@ __pycache__/
 .ruff_cache/
 data/*.db
 data/*.db-*
+logs/
 *.sqlite
 *.sqlite3
 google-credentials.json

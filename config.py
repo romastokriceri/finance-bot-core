@@ -29,22 +29,31 @@ def _int(name: str, default: int) -> int:
     return int(raw)
 
 
+def _bool(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_USER_IDS = _csv_ints("ALLOWED_USER_IDS") if os.getenv("ALLOWED_USER_IDS", "").strip() else []
+OPEN_ACCESS = _bool("OPEN_ACCESS")
+OWNER_USER_ID = _int("OWNER_USER_ID", 0)
 VOICE_CHAT_IDS = _csv_ints("VOICE_CHAT_IDS") if os.getenv("VOICE_CHAT_IDS", "").strip() else []
 
 # faster = CTranslate2, секунди на коротку фразу. openai = старий PyTorch, на CPU може йти хвилини.
 WHISPER_ENGINE = os.getenv("WHISPER_ENGINE", "faster").strip().lower() or "faster"
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small").strip() or "small"
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto").strip().lower() or "auto"
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "auto").strip().lower() or "auto"
-WHISPER_BEAM_SIZE = max(1, _int("WHISPER_BEAM_SIZE", 1))
+WHISPER_BEAM_SIZE = max(1, _int("WHISPER_BEAM_SIZE", 5))
+WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "auto").strip().lower() or "auto"
 WHISPER_CPU_THREADS = _int("WHISPER_CPU_THREADS", 0)
 TZ = os.getenv("TZ", "Europe/Berlin").strip() or "Europe/Berlin"
 DB_PATH = os.getenv("DB_PATH", "data/finance.db").strip() or "data/finance.db"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash").strip() or "google/gemini-2.5-flash"
 
 GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
 GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "google-credentials.json").strip()
@@ -55,6 +64,15 @@ SHEET_FIRST_DATA_ROW = _int("SHEET_FIRST_DATA_ROW", 3)
 
 def sheets_enabled() -> bool:
     return bool(GOOGLE_SHEETS_ID and GOOGLE_CREDENTIALS_FILE)
+
+
+def user_allowed(user_id: int) -> bool:
+    """Власник завжди. Замовника пускає база, не цей список."""
+    return bool(OWNER_USER_ID and user_id == OWNER_USER_ID)
+
+
+def access_configured() -> bool:
+    return bool(OWNER_USER_ID)
 
 
 def zone() -> ZoneInfo:
@@ -72,6 +90,8 @@ def static_errors() -> list[str]:
         errors.append("SHEET_HEADER_ROW має лишатися 1.")
     if SHEET_FIRST_DATA_ROW < 3:
         errors.append("SHEET_FIRST_DATA_ROW має бути >= 3: рядок 1 не чіпаємо, рядок 2 — буфер.")
+    if WHISPER_LANGUAGE not in {"auto", "uk", "ru", "de", "en", "pl"}:
+        errors.append("WHISPER_LANGUAGE має бути auto, uk, ru, de, en або pl.")
     try:
         zone()
     except Exception:

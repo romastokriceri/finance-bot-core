@@ -22,6 +22,17 @@ _model = None
 _runtime: dict[str, str] = {}
 _lock = threading.Lock()
 
+_INITIAL_PROMPT = (
+    "Фінансова операція. Витрата, расход, дохід, доход, приход, заработал, "
+    "переказ, перевод, євро, евро, особисті, личные, робочі, рабочие, "
+    "готівка, наличные, каса, касса, картка, карта, безнал."
+)
+_VAD_PARAMETERS = {
+    "min_speech_duration_ms": 100,
+    "min_silence_duration_ms": 500,
+    "speech_pad_ms": 300,
+}
+
 
 class VoiceError(RuntimeError):
     pass
@@ -94,12 +105,24 @@ def _load_faster():
         compute_type,
         threads,
     )
-    model = WhisperModel(
-        config.WHISPER_MODEL,
-        device=device,
-        compute_type=compute_type,
-        cpu_threads=threads,
-    )
+    try:
+        model = WhisperModel(
+            config.WHISPER_MODEL,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=threads,
+        )
+    except ValueError as exc:
+        if device != "cuda" or compute_type != "float16" or "float16" not in str(exc):
+            raise
+        compute_type = "int8"
+        log.warning("float16 на цій CUDA недоступний, вантажу int8")
+        model = WhisperModel(
+            config.WHISPER_MODEL,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=threads,
+        )
     _runtime.update(engine="faster", device=device, compute_type=compute_type)
     return model
 
@@ -129,16 +152,25 @@ def _model_unlocked():
     return _model
 
 
-def _faster_text(model, path: str, *, vad: bool) -> str:
+def _language_arg(language: str | None) -> str | None:
+    if not language or language == "auto":
+        return None
+    return language
+
+
+def _faster_text(model, path: str, *, vad: bool, language: str | None) -> str:
     segments, info = model.transcribe(
         path,
+        language=_language_arg(language),
         beam_size=config.WHISPER_BEAM_SIZE,
-        temperature=0.0,
+        temperature=(0.0, 0.2, 0.4),
         vad_filter=vad,
+        vad_parameters=_VAD_PARAMETERS,
         condition_on_previous_text=False,
         without_timestamps=True,
+        initial_prompt=_INITIAL_PROMPT,
     )
-    text = "".join(segment.text for segment in segments).strip()
+    text = " ".join(segment.text.strip() for segment in segments if segment.text.strip()).strip()
     log.info(
         "faster-whisper language=%s p=%.2f vad=%s",
         getattr(info, "language", "?"),
@@ -148,17 +180,23 @@ def _faster_text(model, path: str, *, vad: bool) -> str:
     return text
 
 
-def transcribe_wav(path: str) -> str:
+def transcribe_wav(path: str, language: str | None = None) -> str:
     started = time.perf_counter()
     with _lock:
         model = _model_unlocked()
         if config.WHISPER_ENGINE == "openai":
-            result = model.transcribe(path, fp16=False)
+            result = model.transcribe(
+                path,
+                fp16=False,
+                language=_language_arg(language),
+                initial_prompt=_INITIAL_PROMPT,
+                temperature=(0.0, 0.2, 0.4),
+            )
             text = (result.get("text") or "").strip()
         else:
-            text = _faster_text(model, path, vad=True)
+            text = _faster_text(model, path, vad=True, language=language)
             if not text:
-                text = _faster_text(model, path, vad=False)
+                text = _faster_text(model, path, vad=False, language=language)
     log.info("розпізнано за %.1f с, символів %s", time.perf_counter() - started, len(text))
     return text
 
@@ -177,14 +215,14 @@ def warmup() -> None:
     )
 
 
-async def transcribe_file_id(bot, file_id: str) -> str:
+async def transcribe_file_id(bot, file_id: str, language: str | None = None) -> str:
     with tempfile.TemporaryDirectory(prefix="finvoice-") as tmp:
         ogg = os.path.join(tmp, "audio.ogg")
         wav = os.path.join(tmp, "audio.wav")
         tg_file = await bot.get_file(file_id)
         await tg_file.download_to_drive(ogg)
         await asyncio.to_thread(ffmpeg_to_wav, ogg, wav)
-        return await asyncio.to_thread(transcribe_wav, wav)
+        return await asyncio.to_thread(transcribe_wav, wav, language)
 
 
 def main(argv: list[str]) -> int:

@@ -23,18 +23,20 @@ def evaluate() -> tuple[list[str], bool]:
         lines.append("НЕМАЄ    TELEGRAM_BOT_TOKEN — новий бот у @BotFather, не токен складу")
         ok = False
 
-    if config.ALLOWED_USER_IDS:
-        lines.append(f"OK       ALLOWED_USER_IDS: {len(config.ALLOWED_USER_IDS)}")
+    if config.OWNER_USER_ID:
+        lines.append(f"OK       власник {config.OWNER_USER_ID}, замовник підключається через /start")
     else:
-        lines.append("НЕМАЄ    ALLOWED_USER_IDS — без цього бот нікому не відповідає")
+        lines.append("НЕМАЄ    OWNER_USER_ID — без власника нема куди слати дебаг і нікого не пускає")
         ok = False
 
     lines.append(f"OK       TZ={config.TZ}, база {config.DB_PATH}")
 
-    if config.GEMINI_API_KEY:
+    if config.OPENROUTER_API_KEY:
+        lines.append(f"OK       OPENROUTER_API_KEY, модель {config.OPENROUTER_MODEL}")
+    elif config.GEMINI_API_KEY:
         lines.append(f"OK       GEMINI_API_KEY, модель {config.GEMINI_MODEL}")
     else:
-        lines.append("УВАГА    GEMINI_API_KEY порожній — складні фрази розберуться лише якщо вони прості")
+        lines.append("УВАГА    немає OPENROUTER_API_KEY і GEMINI_API_KEY — складні фрази лишаються на локальному розборі")
 
     if shutil.which("ffmpeg"):
         lines.append("OK       ffmpeg у PATH")
@@ -44,7 +46,7 @@ def evaluate() -> tuple[list[str], bool]:
     if config.WHISPER_ENGINE == "faster":
         if importlib.util.find_spec("faster_whisper"):
             lines.append(
-                f"OK       faster-whisper {config.WHISPER_MODEL}, device={config.WHISPER_DEVICE}, beam={config.WHISPER_BEAM_SIZE}"
+                f"OK       faster-whisper {config.WHISPER_MODEL}, language={config.WHISPER_LANGUAGE}, device={config.WHISPER_DEVICE}, beam={config.WHISPER_BEAM_SIZE}"
             )
         else:
             lines.append("УВАГА    faster-whisper не встановлено — pip install -r requirements-voice.txt")
