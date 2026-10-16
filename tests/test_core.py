@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from types import SimpleNamespace
 
@@ -446,6 +447,7 @@ def test_voice_quality_decode_uses_auto_language_and_keeps_word_boundaries(monke
 
     monkeypatch.setattr(voice_pipeline, "_model", FakeModel())
     monkeypatch.setattr(config, "WHISPER_ENGINE", "faster")
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "")
     monkeypatch.setattr(config, "WHISPER_LANGUAGE", "auto")
     monkeypatch.setattr(config, "WHISPER_BEAM_SIZE", 5)
 
@@ -454,6 +456,39 @@ def test_voice_quality_decode_uses_auto_language_and_keeps_word_boundaries(monke
     assert calls["beam_size"] == 5
     assert calls["initial_prompt"]
     assert calls["vad_parameters"]["min_silence_duration_ms"] == 500
+
+
+def test_voice_prefers_openrouter_audio_model(monkeypatch):
+    calls = {}
+
+    def fake_transcribe(path, language):
+        calls.update(path=path, language=language)
+        return "витрата 70 євро"
+
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(config, "OPENROUTER_AUDIO_MODEL", "openai/gpt-4o-transcribe")
+    monkeypatch.setattr(voice_pipeline, "_openrouter_transcribe", fake_transcribe)
+    assert voice_pipeline.transcribe_wav("fake.wav", "auto") == "витрата 70 євро"
+    assert calls == {"path": "fake.wav", "language": "auto"}
+
+
+def test_customer_result_is_mirrored_to_owner(monkeypatch):
+    sent = []
+
+    class FakeBot:
+        async def send_message(self, **kwargs):
+            sent.append(kwargs)
+
+    monkeypatch.setattr(config, "OWNER_USER_ID", 1)
+    context = SimpleNamespace(bot=FakeBot())
+    user = SimpleNamespace(id=7, first_name="Клієнт", username="client")
+    chat = SimpleNamespace(id=77)
+
+    asyncio.run(bot._notify_owner(context, "🟢 Дохід — 700 €", user=user, chat=chat))
+
+    assert sent[0]["chat_id"] == 1
+    assert "user_id=7" in sent[0]["text"]
+    assert "🟢 Дохід — 700 €" in sent[0]["text"]
 
 
 def test_backdated_preview_shows_date():

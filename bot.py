@@ -98,6 +98,33 @@ async def _debug(context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
         log.exception("дебаг власнику")
 
 
+async def _notify_owner(
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    *,
+    user=None,
+    chat=None,
+) -> None:
+    """Mirror customer-facing finance events to the owner's private chat."""
+    owner = config.OWNER_USER_ID
+    if not owner or not text or (user is not None and user.id == owner):
+        return
+    label = " ".join(
+        part
+        for part in (
+            getattr(user, "first_name", None),
+            f"@{user.username}" if getattr(user, "username", None) else None,
+        )
+        if part
+    ) or "без імені"
+    chat_id = getattr(chat, "id", None)
+    header = f"👤 Замовник {label} (user_id={getattr(user, 'id', '?')}, chat_id={chat_id or '?'})"
+    try:
+        await context.bot.send_message(chat_id=owner, text=f"{header}\n{text[:3800]}")
+    except Exception:
+        log.exception("дзеркало власнику")
+
+
 def _commands(lang: str) -> list[BotCommand]:
     return [BotCommand(name, t(lang, f"cmd_{name}")) for name in _COMMANDS]
 
@@ -616,6 +643,7 @@ async def _propose(
     if gaps:
         missing = format_missing(op.raw_transcript or text, gaps, lang)
         await message.reply_text(missing)
+        await _notify_owner(context, missing, user=message.from_user, chat=message.chat)
         return False
     token = secrets.token_hex(4)
     _remember(
@@ -625,6 +653,7 @@ async def _propose(
     )
     preview = format_preview(op, today=today, edit_id=target if editing else None, lang=lang)
     await message.reply_text(preview, reply_markup=_keyboard(token, lang))
+    await _notify_owner(context, preview, user=message.from_user, chat=message.chat)
     return True
 
 
@@ -695,6 +724,7 @@ async def cb_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             warning = await _mirror_upsert(saved, lang)
         text = verb + "\n" + format_preview(op, today=config.today(), lang=lang) + warning
         await query.edit_message_text(text)
+        await _notify_owner(context, text, user=update.effective_user, chat=update.effective_chat)
 
 
 async def cb_no(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

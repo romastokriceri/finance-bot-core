@@ -7,12 +7,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import logging
 import os
 import shutil
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 import config
 
@@ -158,6 +162,40 @@ def _language_arg(language: str | None) -> str | None:
     return language
 
 
+def _openrouter_transcribe(path: str, language: str | None) -> str:
+    """Use OpenRouter's audio model when configured, without loading local Whisper."""
+    with open(path, "rb") as audio_file:
+        encoded = base64.b64encode(audio_file.read()).decode("ascii")
+    payload = {
+        "model": config.OPENROUTER_AUDIO_MODEL,
+        "input_audio": {"data": encoded, "format": "wav"},
+        "prompt": _INITIAL_PROMPT,
+    }
+    detected_language = _language_arg(language)
+    if detected_language:
+        payload["language"] = detected_language
+    request = urllib.request.Request(
+        "https://openrouter.ai/api/v1/audio/transcriptions",
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            result = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise VoiceError(f"OpenRouter audio {exc.code}: {detail}") from exc
+    text = (result.get("text") or "").strip()
+    if not text:
+        raise VoiceError("OpenRouter audio не повернув текст.")
+    log.info("OpenRouter audio model=%s, символів %s", config.OPENROUTER_AUDIO_MODEL, len(text))
+    return text
+
+
 def _faster_text(model, path: str, *, vad: bool, language: str | None) -> str:
     segments, info = model.transcribe(
         path,
@@ -182,6 +220,11 @@ def _faster_text(model, path: str, *, vad: bool, language: str | None) -> str:
 
 def transcribe_wav(path: str, language: str | None = None) -> str:
     started = time.perf_counter()
+    if config.OPENROUTER_API_KEY:
+        try:
+            return _openrouter_transcribe(path, language)
+        except Exception:
+            log.warning("OpenRouter audio не спрацював, переходжу на локальний Whisper", exc_info=True)
     with _lock:
         model = _model_unlocked()
         if config.WHISPER_ENGINE == "openai":

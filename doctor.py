@@ -32,7 +32,9 @@ def evaluate() -> tuple[list[str], bool]:
     lines.append(f"OK       TZ={config.TZ}, база {config.DB_PATH}")
 
     if config.OPENROUTER_API_KEY:
-        lines.append(f"OK       OPENROUTER_API_KEY, модель {config.OPENROUTER_MODEL}")
+        lines.append(
+            f"OK       OPENROUTER_API_KEY, текстова модель {config.OPENROUTER_MODEL}, аудіо {config.OPENROUTER_AUDIO_MODEL}"
+        )
     elif config.GEMINI_API_KEY:
         lines.append(f"OK       GEMINI_API_KEY, модель {config.GEMINI_MODEL}")
     else:
