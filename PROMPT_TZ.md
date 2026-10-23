@@ -45,7 +45,9 @@ Google Sheets лише дзеркало. Таблицю руками для ко
 
 `/balance`, `/month`, `/month 2026-09`, `/recent`, `/last`, `/undo`, `/void 12`, `/edit 12`, `/init`, `/cancel`.
 
-Доступ лише з `ALLOWED_USER_IDS`.
+`/sync` вручну приймає зміни з Google Sheets у SQLite. Видалення рядка в таблиці не видаляє операцію.
+
+Доступ має власник з `OWNER_USER_ID` і один замовник, якого власник прив'язує через `/start`.
 
 ## Таблиця
 

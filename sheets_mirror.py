@@ -125,6 +125,22 @@ def mirror_status(op_id: int, status: str) -> None:
     update_raw(ws, f"{_STATUS_COL}{found}", [[safe_cell(status)]], first)
 
 
+def data_rows() -> list[tuple[int, dict[str, str]]]:
+    """Повертає непорожні рядки таблиці разом із їхнім номером."""
+    if not config.sheets_enabled():
+        return []
+    ws = _worksheet()
+    rows = ws.get_all_values()
+    first = config.SHEET_FIRST_DATA_ROW
+    result: list[tuple[int, dict[str, str]]] = []
+    for row_number, values in enumerate(rows[first - 1 :], start=first):
+        padded = list(values[: len(HEADERS)]) + [""] * max(0, len(HEADERS) - len(values))
+        if not any(str(value).strip() for value in padded):
+            continue
+        result.append((row_number, dict(zip(HEADERS, padded))))
+    return result
+
+
 def init_headers() -> None:
     if not config.sheets_enabled():
         raise RuntimeError("Спочатку заповни GOOGLE_SHEETS_ID і GOOGLE_CREDENTIALS_FILE.")

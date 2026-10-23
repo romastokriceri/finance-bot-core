@@ -1,16 +1,15 @@
-"""Фраза → операція. OpenRouter або Gemini, якщо є ключ; інакше локальний розбір UK/RU/DE."""
+"""Фраза → операція. OmniRouters або Gemini, якщо є ключ; інакше локальний розбір UK/RU/DE."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
-import urllib.error
-import urllib.request
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 import config
+import omni_router
 from models import ACCOUNTS, CATEGORIES, ParsedOp
 
 log = logging.getLogger(__name__)
@@ -217,13 +216,13 @@ _TYPE_ALIASES = {
 
 def parse_transcript(text: str, today: date) -> ParsedOp:
     raw = " ".join(text.split())
-    if config.OPENROUTER_API_KEY:
+    if omni_router.configured() and config.OMNIROUTERS_TEXT_MODEL:
         try:
-            op = parse_with_openrouter(raw, today)
+            op = parse_with_omnirouters(raw, today)
             op.raw_transcript = raw
             return finalize(_guard_llm_result(op, raw, today))
         except Exception:
-            log.exception("OpenRouter не розібрав фразу, переходжу на локальний розбір")
+            log.exception("OmniRouters не розібрав фразу, переходжу на локальний розбір")
     elif config.GEMINI_API_KEY:
         try:
             op = parse_with_gemini(raw, today)
@@ -234,29 +233,11 @@ def parse_transcript(text: str, today: date) -> ParsedOp:
     return finalize(parse_heuristic(raw, today))
 
 
-def parse_with_openrouter(text: str, today: date) -> ParsedOp:
-    body = json.dumps(
-        {
-            "model": config.OPENROUTER_MODEL,
-            "temperature": 0.1,
-            "messages": [{"role": "user", "content": _gemini_prompt(text, today)}],
-        }
-    ).encode()
-    request = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
+def parse_with_omnirouters(text: str, today: date) -> ParsedOp:
+    payload = omni_router.chat_completion(
+        config.OMNIROUTERS_TEXT_MODEL,
+        [{"role": "user", "content": _gemini_prompt(text, today)}],
     )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read().decode())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
-        raise RuntimeError(f"OpenRouter {exc.code}: {detail}") from exc
     content = payload["choices"][0]["message"]["content"]
     return parsed_from_llm_json(extract_json(content or ""), text, today)
 

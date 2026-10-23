@@ -24,6 +24,7 @@ from telegram.ext import (
 import config
 import db
 import sheets_mirror
+import sheets_sync
 from doctor import evaluate
 from i18n import normalize, t
 from models import ACCOUNTS, ParsedOp, problems
@@ -36,13 +37,14 @@ log = logging.getLogger(__name__)
 
 AWAIT_EDIT = 1
 _locks: dict[int, asyncio.Lock] = {}
-_COMMANDS = ("balance", "month", "recent", "undo", "void", "edit", "init", "lang", "cancel")
+_COMMANDS = ("balance", "month", "recent", "sync", "undo", "void", "edit", "init", "lang", "cancel")
 _INIT_ACCOUNT_WORDS = {
     "personal_cash": "особисті готівка",
     "personal_bank": "особисті картка",
     "work_cash": "робочі готівка",
     "work_bank": "робочі картка",
 }
+_sheets_sync_task: asyncio.Task | None = None
 
 
 def _customer() -> dict | None:
@@ -177,6 +179,15 @@ def _keyboard(token: str, lang: str) -> InlineKeyboardMarkup:
     )
 
 
+def _sheet_keyboard(lang: str) -> InlineKeyboardMarkup | None:
+    url = config.sheets_url()
+    if not url:
+        return None
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(t(lang, "btn_open_sheet"), url=url)]]
+    )
+
+
 def _lang_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [[
@@ -222,10 +233,36 @@ def _remember(context: ContextTypes.DEFAULT_TYPE, token: str, payload: dict) -> 
 
 
 async def _post_init(app: Application) -> None:
+    global _sheets_sync_task
     db.init_db(config.DB_PATH)
     await app.bot.set_my_commands(_commands("ru"))
     log.info("база %s", config.DB_PATH)
     asyncio.create_task(_warm_voice())
+    if config.sheets_enabled():
+        _sheets_sync_task = asyncio.create_task(_sync_sheets_loop())
+
+
+async def _post_shutdown(app: Application) -> None:
+    global _sheets_sync_task
+    if _sheets_sync_task is None:
+        return
+    _sheets_sync_task.cancel()
+    try:
+        await _sheets_sync_task
+    except asyncio.CancelledError:
+        pass
+    _sheets_sync_task = None
+
+
+async def _sync_sheets_loop() -> None:
+    while True:
+        try:
+            result = await asyncio.to_thread(sheets_sync.sync_once, config.DB_PATH)
+            if result.changed or result.errors:
+                log.info("синхронізація Sheets: %s", result.summary().replace("\n", " | "))
+        except Exception:
+            log.exception("фонова синхронізація Sheets не вдалася")
+        await asyncio.sleep(config.SHEETS_SYNC_INTERVAL_SECONDS)
 
 
 async def _warm_voice() -> None:
@@ -371,7 +408,7 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     lang = _lang(update)
     totals = await asyncio.to_thread(db.balances, config.DB_PATH)
-    await update.message.reply_text(format_balances(totals, lang))
+    await update.message.reply_text(format_balances(totals, lang), reply_markup=_sheet_keyboard(lang))
 
 
 async def cmd_month(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -391,7 +428,7 @@ async def cmd_month(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.reply_text(t(lang, "month_range"))
             return
     summary = await asyncio.to_thread(db.month_summary, config.DB_PATH, year, month)
-    await update.message.reply_text(format_month(year, month, summary, lang))
+    await update.message.reply_text(format_month(year, month, summary, lang), reply_markup=_sheet_keyboard(lang))
 
 
 async def cmd_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -399,7 +436,14 @@ async def cmd_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     lang = _lang(update)
     rows = await asyncio.to_thread(db.recent_confirmed, config.DB_PATH, 8)
-    await update.message.reply_text(format_recent(rows, lang))
+    await update.message.reply_text(format_recent(rows, lang), reply_markup=_sheet_keyboard(lang))
+
+
+async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _allowed(update) or update.message is None:
+        return
+    result = await asyncio.to_thread(sheets_sync.sync_once, config.DB_PATH)
+    await update.message.reply_text(result.summary())
 
 
 async def cmd_last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -407,7 +451,10 @@ async def cmd_last(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     lang = _lang(update)
     row = await asyncio.to_thread(db.last_confirmed, config.DB_PATH)
-    await update.message.reply_text(t(lang, "empty") if row is None else format_row_short(row, lang))
+    await update.message.reply_text(
+        t(lang, "empty") if row is None else format_row_short(row, lang),
+        reply_markup=_sheet_keyboard(lang),
+    )
 
 
 async def cmd_undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -723,7 +770,7 @@ async def cb_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if saved is not None:
             warning = await _mirror_upsert(saved, lang)
         text = verb + "\n" + format_preview(op, today=config.today(), lang=lang) + warning
-        await query.edit_message_text(text)
+        await query.edit_message_text(text, reply_markup=_sheet_keyboard(lang))
         await _notify_owner(context, text, user=update.effective_user, chat=update.effective_chat)
 
 
@@ -774,6 +821,7 @@ def build_app(token: str) -> Application:
         .token(token)
         .concurrent_updates(True)
         .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .build()
     )
     edit_conv = ConversationHandler(
@@ -803,6 +851,7 @@ def build_app(token: str) -> Application:
     app.add_handler(CommandHandler("balance", cmd_balance))
     app.add_handler(CommandHandler("month", cmd_month))
     app.add_handler(CommandHandler("recent", cmd_recent))
+    app.add_handler(CommandHandler("sync", cmd_sync))
     app.add_handler(CommandHandler("last", cmd_last))
     app.add_handler(CommandHandler("undo", cmd_undo))
     app.add_handler(CommandHandler("void", cmd_void))

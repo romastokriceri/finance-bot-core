@@ -1,13 +1,16 @@
 import asyncio
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 
 import pytest
 
 import bot
+import backup
 import config
 import db
+import omni_router
 import sheets_mirror
+import sheets_sync
 import voice_pipeline
 from doctor import evaluate
 from models import ParsedOp, problems
@@ -417,6 +420,87 @@ def test_mirror_off_and_doctor(monkeypatch):
     assert config.static_errors()
 
 
+def test_sheet_url(monkeypatch):
+    monkeypatch.setattr(config, "GOOGLE_SHEETS_ID", "sheet-123")
+    monkeypatch.setattr(config, "GOOGLE_SHEETS_URL", "")
+    assert config.sheets_url() == "https://docs.google.com/spreadsheets/d/sheet-123/edit"
+
+    monkeypatch.setattr(config, "GOOGLE_SHEETS_URL", "https://docs.google.com/custom-link")
+    assert config.sheets_url() == "https://docs.google.com/custom-link"
+
+
+def test_sheet_button(monkeypatch):
+    monkeypatch.setattr(config, "GOOGLE_SHEETS_URL", "https://docs.google.com/spreadsheets/d/sheet-123/edit")
+    keyboard = bot._sheet_keyboard("uk")
+    assert keyboard is not None
+    button = keyboard.inline_keyboard[0][0]
+    assert button.url == "https://docs.google.com/spreadsheets/d/sheet-123/edit"
+    assert button.callback_data is None
+
+
+def test_sheet_sync_parses_and_updates_operation(monkeypatch, tmp_path):
+    path = str(tmp_path / "finance.db")
+    saved = db.add_operation(path, _op(note="до зміни"))
+    monkeypatch.setattr(config, "GOOGLE_SHEETS_ID", "sheet-123")
+    monkeypatch.setattr(config, "GOOGLE_CREDENTIALS_FILE", "credentials.json")
+    monkeypatch.setattr(
+        sheets_mirror,
+        "data_rows",
+        lambda: [(3, {
+            "Date": "28.09.2026",
+            "ID": str(saved["id"]),
+            "Type": "Расход",
+            "Amount_EUR": "75,50",
+            "Category": "Топливо",
+            "Car": "Touareg",
+            "Account": "personal_cash",
+            "From_Account": "",
+            "To_Account": "",
+            "Note": "змінено в таблиці",
+            "Status": "confirmed",
+            "Transcript": "ручна правка",
+            "Recorded_At": saved["created_at"],
+        })],
+    )
+    result = sheets_sync.sync_once(path)
+    assert result.changed == 1
+    updated = db.get_operation(path, saved["id"])
+    assert updated["amount_cents"] == 7550
+    assert updated["note"] == "змінено в таблиці"
+
+
+def test_sheet_sync_voids_operation(monkeypatch, tmp_path):
+    path = str(tmp_path / "finance.db")
+    saved = db.add_operation(path, _op())
+    monkeypatch.setattr(config, "GOOGLE_SHEETS_ID", "sheet-123")
+    monkeypatch.setattr(config, "GOOGLE_CREDENTIALS_FILE", "credentials.json")
+    row = {
+        "Date": "28.09.2026", "ID": str(saved["id"]), "Type": "expense", "Amount_EUR": "70",
+        "Category": "fuel", "Car": "", "Account": "personal_cash", "From_Account": "",
+        "To_Account": "", "Note": "", "Status": "void", "Transcript": "", "Recorded_At": "",
+    }
+    monkeypatch.setattr(sheets_mirror, "data_rows", lambda: [(3, row)])
+    result = sheets_sync.sync_once(path)
+    assert result.voided == 1
+    assert db.get_operation(path, saved["id"])["status"] == "void"
+
+
+def test_backup_daily_and_weekly_retention(monkeypatch, tmp_path):
+    path = str(tmp_path / "finance.db")
+    db.add_operation(path, _op())
+    folder = tmp_path / "backups"
+    monkeypatch.setattr(config, "BACKUP_ENABLED", True)
+
+    backup.maintain(now=datetime(2026, 9, 28, 9), db_path=path, backup_dir=str(folder))
+    backup.maintain(now=datetime(2026, 9, 29, 9), db_path=path, backup_dir=str(folder))
+    assert len(list(folder.glob("*.sqlite3"))) == 2
+
+    backup.maintain(now=datetime(2026, 10, 4, 9), db_path=path, backup_dir=str(folder))
+    copies = list(folder.glob("*.sqlite3"))
+    assert len(copies) == 1
+    assert copies[0].name.endswith("2026-10-04.sqlite3")
+
+
 def test_ffmpeg_command():
     assert ffmpeg_cmd("a.ogg", "a.wav") == ["ffmpeg", "-y", "-i", "a.ogg", "-ar", "16000", "-ac", "1", "a.wav"]
 
@@ -447,7 +531,7 @@ def test_voice_quality_decode_uses_auto_language_and_keeps_word_boundaries(monke
 
     monkeypatch.setattr(voice_pipeline, "_model", FakeModel())
     monkeypatch.setattr(config, "WHISPER_ENGINE", "faster")
-    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "")
+    monkeypatch.setattr(config, "OMNIROUTERS_API_KEY", "")
     monkeypatch.setattr(config, "WHISPER_LANGUAGE", "auto")
     monkeypatch.setattr(config, "WHISPER_BEAM_SIZE", 5)
 
@@ -458,18 +542,29 @@ def test_voice_quality_decode_uses_auto_language_and_keeps_word_boundaries(monke
     assert calls["vad_parameters"]["min_silence_duration_ms"] == 500
 
 
-def test_voice_prefers_openrouter_audio_model(monkeypatch):
+def test_voice_prefers_omnirouters_audio_model(monkeypatch):
     calls = {}
 
     def fake_transcribe(path, language):
         calls.update(path=path, language=language)
         return "витрата 70 євро"
 
-    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "test-key")
-    monkeypatch.setattr(config, "OPENROUTER_AUDIO_MODEL", "openai/gpt-4o-transcribe")
-    monkeypatch.setattr(voice_pipeline, "_openrouter_transcribe", fake_transcribe)
+    monkeypatch.setattr(config, "OMNIROUTERS_API_KEY", "test-key")
+    monkeypatch.setattr(config, "OMNIROUTERS_BASE_URL", "https://omnirouters.example/v1")
+    monkeypatch.setattr(config, "OMNIROUTERS_AUDIO_MODEL", "audio-model")
+    monkeypatch.setattr(voice_pipeline, "_omnirouters_transcribe", fake_transcribe)
     assert voice_pipeline.transcribe_wav("fake.wav", "auto") == "витрата 70 євро"
     assert calls == {"path": "fake.wav", "language": "auto"}
+
+
+def test_omnirouters_model_catalog_rejects_unavailable_model(monkeypatch):
+    monkeypatch.setattr(config, "OMNIROUTERS_MODEL_REFRESH_SECONDS", 300)
+    monkeypatch.setattr(omni_router, "_models_cache", None)
+    monkeypatch.setattr(omni_router, "_request_json", lambda path, **kwargs: {"data": [{"id": "available-model"}]})
+    assert omni_router.available_models(force=True) == {"available-model"}
+    omni_router.require_model("available-model")
+    with pytest.raises(omni_router.OmniRouterError):
+        omni_router.require_model("not-enabled")
 
 
 def test_customer_result_is_mirrored_to_owner(monkeypatch):

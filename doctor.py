@@ -31,14 +31,14 @@ def evaluate() -> tuple[list[str], bool]:
 
     lines.append(f"OK       TZ={config.TZ}, база {config.DB_PATH}")
 
-    if config.OPENROUTER_API_KEY:
+    if config.OMNIROUTERS_API_KEY:
         lines.append(
-            f"OK       OPENROUTER_API_KEY, текстова модель {config.OPENROUTER_MODEL}, аудіо {config.OPENROUTER_AUDIO_MODEL}"
+            f"OK       OMNIROUTERS_API_KEY, base={config.OMNIROUTERS_BASE_URL}, текст={config.OMNIROUTERS_TEXT_MODEL or 'не задано'}, аудіо={config.OMNIROUTERS_AUDIO_MODEL or 'не задано'}"
         )
     elif config.GEMINI_API_KEY:
         lines.append(f"OK       GEMINI_API_KEY, модель {config.GEMINI_MODEL}")
     else:
-        lines.append("УВАГА    немає OPENROUTER_API_KEY і GEMINI_API_KEY — складні фрази лишаються на локальному розборі")
+        lines.append("УВАГА    немає OMNIROUTERS_API_KEY і GEMINI_API_KEY — складні фрази лишаються на локальному розборі")
 
     if shutil.which("ffmpeg"):
         lines.append("OK       ffmpeg у PATH")

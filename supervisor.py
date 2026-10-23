@@ -11,6 +11,9 @@ import sys
 from threading import Event
 import time
 
+import backup
+import config
+
 
 ROOT = Path(__file__).resolve().parent
 LOG_DIR = ROOT / "logs"
@@ -56,8 +59,28 @@ def _terminate(child: subprocess.Popen[bytes], logger: logging.Logger) -> None:
         child.wait()
 
 
+def _run_backup(logger: logging.Logger) -> None:
+    try:
+        result = backup.maintain(db_path=config.DB_PATH, backup_dir=config.BACKUP_DIR)
+        if result.created:
+            logger.info("створено щоденний бекап %s", result.created)
+        if result.removed:
+            logger.info("видалено старих бекапів: %s", result.removed)
+    except Exception:
+        logger.exception("не вдалося створити бекап")
+
+
+def _wait_for_child(child: subprocess.Popen[bytes], logger: logging.Logger) -> int:
+    while True:
+        try:
+            return child.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            _run_backup(logger)
+
+
 def run() -> int:
     logger = configure_logging()
+    _run_backup(logger)
     delay = INITIAL_DELAY
     stop_event = Event()
     child: subprocess.Popen[bytes] | None = None
@@ -81,7 +104,7 @@ def run() -> int:
                 stdout=bot_log,
                 stderr=subprocess.STDOUT,
             )
-            return_code = child.wait()
+            return_code = _wait_for_child(child, logger)
         uptime = time.monotonic() - started
         child = None
         if stop_event.is_set() or return_code == 0:

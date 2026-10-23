@@ -52,19 +52,36 @@ DB_PATH = os.getenv("DB_PATH", "data/finance.db").strip() or "data/finance.db"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash").strip() or "google/gemini-2.5-flash"
-OPENROUTER_AUDIO_MODEL = os.getenv("OPENROUTER_AUDIO_MODEL", "openai/gpt-4o-transcribe").strip() or "openai/gpt-4o-transcribe"
+OMNIROUTERS_API_KEY = os.getenv("OMNIROUTERS_API_KEY", "").strip()
+OMNIROUTERS_BASE_URL = os.getenv("OMNIROUTERS_BASE_URL", "https://omnirouters.com/v1").strip() or "https://omnirouters.com/v1"
+OMNIROUTERS_TEXT_MODEL = os.getenv("OMNIROUTERS_TEXT_MODEL", "").strip()
+OMNIROUTERS_AUDIO_MODEL = os.getenv("OMNIROUTERS_AUDIO_MODEL", "").strip()
+OMNIROUTERS_AUDIO_PROTOCOL = os.getenv("OMNIROUTERS_AUDIO_PROTOCOL", "transcriptions").strip().lower() or "transcriptions"
+OMNIROUTERS_MODEL_REFRESH_SECONDS = max(30, _int("OMNIROUTERS_MODEL_REFRESH_SECONDS", 300))
 
 GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
+GOOGLE_SHEETS_URL = os.getenv("GOOGLE_SHEETS_URL", "").strip()
 GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "google-credentials.json").strip()
 SHEET_NAME = os.getenv("SHEET_NAME", "Операції").strip() or "Операції"
 SHEET_HEADER_ROW = _int("SHEET_HEADER_ROW", 1)
 SHEET_FIRST_DATA_ROW = _int("SHEET_FIRST_DATA_ROW", 3)
+SHEETS_SYNC_INTERVAL_SECONDS = max(60, _int("SHEETS_SYNC_INTERVAL_SECONDS", 300))
+
+BACKUP_DIR = os.getenv("BACKUP_DIR", "backups").strip() or "backups"
+BACKUP_ENABLED = _bool("BACKUP_ENABLED") if os.getenv("BACKUP_ENABLED", "").strip() else True
 
 
 def sheets_enabled() -> bool:
     return bool(GOOGLE_SHEETS_ID and GOOGLE_CREDENTIALS_FILE)
+
+
+def sheets_url() -> str:
+    """Посилання для кнопки: явне з env або стандартний URL за ID таблиці."""
+    if GOOGLE_SHEETS_URL:
+        return GOOGLE_SHEETS_URL
+    if GOOGLE_SHEETS_ID:
+        return f"https://docs.google.com/spreadsheets/d/{GOOGLE_SHEETS_ID}/edit"
+    return ""
 
 
 def user_allowed(user_id: int) -> bool:
@@ -93,6 +110,8 @@ def static_errors() -> list[str]:
         errors.append("SHEET_FIRST_DATA_ROW має бути >= 3: рядок 1 не чіпаємо, рядок 2 — буфер.")
     if WHISPER_LANGUAGE not in {"auto", "uk", "ru", "de", "en", "pl"}:
         errors.append("WHISPER_LANGUAGE має бути auto, uk, ru, de, en або pl.")
+    if OMNIROUTERS_AUDIO_PROTOCOL not in {"transcriptions", "chat"}:
+        errors.append("OMNIROUTERS_AUDIO_PROTOCOL має бути transcriptions або chat.")
     try:
         zone()
     except Exception:
