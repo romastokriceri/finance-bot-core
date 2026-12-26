@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 ACCOUNTS: dict[str, dict[str, str]] = {
@@ -55,6 +55,9 @@ class ParsedOp:
     raw_transcript: str = ""
     currency: str = "EUR"
     amount_count: int = 1
+    source: str = "telegram"
+    parser_version: str = "finance-nlp-v1"
+    review_flags: list[str] = field(default_factory=list)
 
     def to_db(self) -> dict:
         if self.occurred_on is None:
@@ -70,6 +73,11 @@ class ParsedOp:
             "to_account": self.to_account,
             "note": self.note,
             "raw_transcript": self.raw_transcript,
+            "confidence": float(self.confidence),
+            "needs_review": bool(needs_review(self)),
+            "review_flags": list(review_flags(self)),
+            "source": self.source,
+            "parser_version": self.parser_version,
         }
 
 
@@ -94,3 +102,17 @@ def problems(op: ParsedOp) -> list[str]:
         elif op.from_account == op.to_account:
             missing.append("рахунки переказу збігаються")
     return missing
+
+
+def review_flags(op: ParsedOp) -> list[str]:
+    """Warnings that do not block saving, but should remain visible for audit."""
+    flags = list(op.review_flags)
+    if op.confidence < 0.7 and "low_confidence" not in flags:
+        flags.append("low_confidence")
+    if op.category == "other" and op.type in {"expense", "income"} and "other_category" not in flags:
+        flags.append("other_category")
+    return flags
+
+
+def needs_review(op: ParsedOp) -> bool:
+    return bool(review_flags(op))

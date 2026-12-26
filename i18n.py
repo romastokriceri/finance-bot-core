@@ -13,7 +13,9 @@ _TEXT: dict[str, dict[str, str]] = {
             "/balance — баланси\n"
             "/month — цей місяць\n"
             "/month 2026-09 — конкретний місяць\n"
+            "/report — повний звіт\n"
             "/recent — останні\n"
+            "/review — записи на перевірку\n"
             "/undo — скасувати останню\n"
             "/void 12 — скасувати за номером\n"
             "/edit 12 — виправити за номером\n"
@@ -23,7 +25,9 @@ _TEXT: dict[str, dict[str, str]] = {
         ),
         "cmd_balance": "Баланс рахунків",
         "cmd_month": "Звіт за місяць",
+        "cmd_report": "Повний звіт",
         "cmd_recent": "Останні операції",
+        "cmd_review": "Потребують перевірки",
         "cmd_undo": "Скасувати останню",
         "cmd_void": "Скасувати за номером",
         "cmd_edit": "Виправити за номером",
@@ -53,6 +57,15 @@ _TEXT: dict[str, dict[str, str]] = {
         "transfers": "Перекази: {money}",
         "spent_by": "Витрати по категоріях:",
         "earned_by": "Доходи по категоріях:",
+        "report_start": "На початок місяця:",
+        "report_end": "На кінець місяця:",
+        "largest_expenses": "Найбільші витрати:",
+        "review_count": "Потребують перевірки: {count}",
+        "report_review_hint": "Перевір через /review",
+        "review_head": "Операції на перевірку:",
+        "review_empty": "Записів на перевірку немає.",
+        "review_low_confidence": "низька впевненість",
+        "review_other_category": "категорія Інше",
         "empty": "Поки порожньо.",
         "missing": "Не записую, бо бракує даних:\n{hints}\n\n🗣 {text}\n\nПриклад: «витрата 70 євро топливо Туарег, особисті готівка».",
         "btn_save": "✅ Записати",
@@ -117,7 +130,9 @@ _TEXT: dict[str, dict[str, str]] = {
             "/balance — балансы\n"
             "/month — этот месяц\n"
             "/month 2026-09 — конкретный месяц\n"
+            "/report — полный отчёт\n"
             "/recent — последние\n"
+            "/review — записи на проверку\n"
             "/undo — отменить последнюю\n"
             "/void 12 — отменить по номеру\n"
             "/edit 12 — исправить по номеру\n"
@@ -127,7 +142,9 @@ _TEXT: dict[str, dict[str, str]] = {
         ),
         "cmd_balance": "Баланс счетов",
         "cmd_month": "Отчёт за месяц",
+        "cmd_report": "Полный отчёт",
         "cmd_recent": "Последние операции",
+        "cmd_review": "Требуют проверки",
         "cmd_undo": "Отменить последнюю",
         "cmd_void": "Отменить по номеру",
         "cmd_edit": "Исправить по номеру",
@@ -157,6 +174,15 @@ _TEXT: dict[str, dict[str, str]] = {
         "transfers": "Переводы: {money}",
         "spent_by": "Расходы по категориям:",
         "earned_by": "Доходы по категориям:",
+        "report_start": "На начало месяца:",
+        "report_end": "На конец месяца:",
+        "largest_expenses": "Крупнейшие расходы:",
+        "review_count": "Требуют проверки: {count}",
+        "report_review_hint": "Проверь через /review",
+        "review_head": "Операции на проверку:",
+        "review_empty": "Записей на проверку нет.",
+        "review_low_confidence": "низкая уверенность",
+        "review_other_category": "категория Другое",
         "empty": "Пока пусто.",
         "missing": "Не записываю, не хватает данных:\n{hints}\n\n🗣 {text}\n\nПример: «расход 70 евро топливо Туарег, личные наличные».",
         "btn_save": "✅ Записать",

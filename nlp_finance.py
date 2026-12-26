@@ -10,7 +10,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 import config
 import omni_router
-from models import ACCOUNTS, CATEGORIES, ParsedOp
+from models import ACCOUNTS, CATEGORIES, ParsedOp, problems
 
 log = logging.getLogger(__name__)
 
@@ -213,9 +213,26 @@ _TYPE_ALIASES = {
     "початковий_залишок": "opening",
 }
 
+# Стабільний словник однотипних фраз фінбота. Він використовується і в
+# підказці LLM, і як контракт для локального fast-path без мережевого виклику.
+FINANCE_LEXICON = {
+    "expense": ("витрата", "расход", "потратив", "купив", "оплатив", "списали"),
+    "income": ("дохід", "доход", "приход", "заработал", "заробив", "отримав", "получил", "поступило"),
+    "transfer": ("переказ", "перевод", "перекинув", "перевел", "перевёл", "перекинь", "transfer"),
+    "opening": ("початковий залишок", "начальный остаток", "стартовий залишок", "opening"),
+    "personal": ("особисті", "особиста", "особистих", "личные", "личных", "личную", "personal", "privat"),
+    "work": ("робочі", "робоча", "робочих", "рабочие", "рабочую", "рабочих", "work", "фірмові", "фирменные"),
+    "cash": ("готівка", "готівкою", "наличные", "наличными", "налом", "каса", "касу", "касса", "кассу", "cash"),
+    "bank": ("картка", "картку", "карткою", "карта", "карту", "карте", "безнал", "безготівка", "bank"),
+}
+
 
 def parse_transcript(text: str, today: date) -> ParsedOp:
     raw = " ".join(text.split())
+    local = finalize(parse_heuristic(raw, today))
+    if not problems(local):
+        log.debug("локальний fast-path без LLM: %s", raw)
+        return local
     if omni_router.configured() and config.OMNIROUTERS_TEXT_MODEL:
         try:
             op = parse_with_omnirouters(raw, today)
@@ -239,6 +256,8 @@ def parse_with_omnirouters(text: str, today: date) -> ParsedOp:
         [{"role": "user", "content": _gemini_prompt(text, today)}],
     )
     content = payload["choices"][0]["message"]["content"]
+    if isinstance(content, list):
+        content = " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
     return parsed_from_llm_json(extract_json(content or ""), text, today)
 
 
@@ -260,11 +279,12 @@ def parse_with_gemini(text: str, today: date) -> ParsedOp:
 def _gemini_prompt(text: str, today: date) -> str:
     accounts = ", ".join(ACCOUNTS)
     categories = ", ".join(CATEGORIES)
+    lexicon = "; ".join(f"{key}: {', '.join(words)}" for key, words in FINANCE_LEXICON.items())
     return (
         "Розбери фразу особистого фін обліку. Мови: українська, російська, німецька.\n"
         f"Сьогодні: {today.isoformat()}. «вчора» і «сьогодні» рахуй від цієї дати.\n"
         f"Рахунки (id): {accounts}.\n"
-        "personal = особисті/личные, work = робочі/рабочие; cash = готівка/наличные/касса, bank = картка/карта/безготівка/безнал.\n"
+        f"Постійний словник термінів: {lexicon}. Якщо слово є в цьому словнику, не вигадуй інше значення.\n"
         f"Категорії (id): {categories}. Якщо неясно — other. Для переказу category = null.\n"
         "type: expense | income | transfer | opening. Приход, заработал, получил = income; начальный остаток = opening.\n"
         "Для expense/income заповни account, from_account і to_account = null.\n"

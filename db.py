@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+import json
 import sqlite3
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 import config
@@ -25,6 +26,13 @@ CREATE TABLE IF NOT EXISTS operations (
     note TEXT,
     raw_transcript TEXT,
     status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'void')),
+    source TEXT NOT NULL DEFAULT 'telegram',
+    parser_version TEXT NOT NULL DEFAULT 'legacy',
+    confidence REAL NOT NULL DEFAULT 0,
+    needs_review INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
+    review_flags TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
     CHECK (
         (
             type IN ('expense', 'income', 'opening')
@@ -54,6 +62,21 @@ CREATE TABLE IF NOT EXISTS app_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS processed_messages (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    processed_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id, kind)
+);
+CREATE TABLE IF NOT EXISTS pending_drafts (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
 """
 
 
@@ -74,6 +97,7 @@ def init_db(path: str | None = None) -> None:
     try:
         conn.executescript(SCHEMA)
         _migrate_opening_type(conn)
+        _migrate_operation_metadata(conn)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(bot_users)")}
         if "lang" not in columns:
             conn.execute("ALTER TABLE bot_users ADD COLUMN lang TEXT NOT NULL DEFAULT 'ru'")
@@ -145,6 +169,24 @@ def _migrate_opening_type(conn: sqlite3.Connection) -> None:
     )
     conn.execute("DROP TABLE operations_legacy")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_operations_occurred ON operations (occurred_on, status)")
+
+
+def _migrate_operation_metadata(conn: sqlite3.Connection) -> None:
+    """Add audit fields to databases created by older bot versions."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(operations)")}
+    additions = {
+        "source": "TEXT NOT NULL DEFAULT 'telegram'",
+        "parser_version": "TEXT NOT NULL DEFAULT 'legacy'",
+        "confidence": "REAL NOT NULL DEFAULT 0",
+        "needs_review": "INTEGER NOT NULL DEFAULT 0",
+        "review_flags": "TEXT NOT NULL DEFAULT '[]'",
+        "updated_at": "TEXT NOT NULL DEFAULT ''",
+        "revision": "INTEGER NOT NULL DEFAULT 1",
+    }
+    for name, definition in additions.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE operations ADD COLUMN {name} {definition}")
+    conn.execute("UPDATE operations SET updated_at = created_at WHERE updated_at = ''")
 
 
 def _run(path: str, fn: Callable[[sqlite3.Connection], object]) -> object:
@@ -295,6 +337,15 @@ def _row(conn: sqlite3.Connection, op_id: int) -> dict | None:
     return dict(found) if found else None
 
 
+def _review_flags_from_row(row: dict) -> list[str]:
+    raw = row.get("review_flags") or "[]"
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return []
+    return [str(value) for value in parsed] if isinstance(parsed, list) else []
+
+
 def _check_accounts(op: dict) -> None:
     kind = op["type"]
     if kind in {"expense", "income", "opening"}:
@@ -320,8 +371,10 @@ def add_operation(path: str, op: dict, *, created_at: str | None = None) -> dict
             """
             INSERT INTO operations (
                 created_at, occurred_on, type, amount_cents, category, car,
-                account, from_account, to_account, note, raw_transcript, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed')
+                account, from_account, to_account, note, raw_transcript, status,
+                source, parser_version, confidence, needs_review, review_flags,
+                updated_at, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 stamp,
@@ -335,6 +388,12 @@ def add_operation(path: str, op: dict, *, created_at: str | None = None) -> dict
                 op.get("to_account"),
                 op.get("note"),
                 op.get("raw_transcript"),
+                op.get("source") or "telegram",
+                op.get("parser_version") or "legacy",
+                float(op.get("confidence") or 0),
+                1 if op.get("needs_review") else 0,
+                json.dumps(op.get("review_flags") or [], ensure_ascii=False),
+                stamp,
             ),
         )
         saved = _row(conn, int(cur.lastrowid))
@@ -380,6 +439,115 @@ def recent_confirmed(path: str, limit: int = 8) -> list[dict]:
     return _run(path, read)  # type: ignore[return-value]
 
 
+def review_queue(path: str, limit: int = 20) -> list[dict]:
+    def read(conn: sqlite3.Connection) -> list[dict]:
+        rows = conn.execute(
+            """
+            SELECT * FROM operations
+            WHERE status = 'confirmed' AND needs_review = 1
+            ORDER BY occurred_on DESC, id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    return _run(path, read)  # type: ignore[return-value]
+
+
+def claim_message(path: str, chat_id: int, message_id: int, kind: str) -> bool:
+    """Atomically accept an incoming Telegram message only once."""
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def write(conn: sqlite3.Connection) -> bool:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO processed_messages (chat_id, message_id, kind, processed_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (int(chat_id), int(message_id), str(kind), stamp),
+        )
+        return cur.rowcount == 1
+
+    return bool(_run(path, write))
+
+
+def save_draft(
+    path: str,
+    token: str,
+    user_id: int,
+    chat_id: int,
+    payload: dict,
+    *,
+    ttl_seconds: int = 1800,
+) -> None:
+    now = datetime.now(timezone.utc)
+    created = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires = (now + timedelta(seconds=max(60, ttl_seconds))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def write(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "DELETE FROM pending_drafts WHERE user_id = ? AND chat_id = ?",
+            (int(user_id), int(chat_id)),
+        )
+        conn.execute(
+            """
+            INSERT INTO pending_drafts
+                (token, user_id, chat_id, payload_json, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                token,
+                int(user_id),
+                int(chat_id),
+                json.dumps(payload, ensure_ascii=False),
+                created,
+                expires,
+            ),
+        )
+
+    _run(path, write)
+
+
+def get_draft(path: str, token: str, user_id: int, chat_id: int) -> dict | None:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def read(conn: sqlite3.Connection) -> dict | None:
+        conn.execute("DELETE FROM pending_drafts WHERE expires_at <= ?", (now,))
+        row = conn.execute(
+            """
+            SELECT payload_json FROM pending_drafts
+            WHERE token = ? AND user_id = ? AND chat_id = ? AND expires_at > ?
+            """,
+            (token, int(user_id), int(chat_id), now),
+        ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["payload_json"])
+
+    return _run(path, read)  # type: ignore[return-value]
+
+
+def delete_draft(path: str, token: str, user_id: int, chat_id: int) -> None:
+    _run(
+        path,
+        lambda conn: conn.execute(
+            "DELETE FROM pending_drafts WHERE token = ? AND user_id = ? AND chat_id = ?",
+            (token, int(user_id), int(chat_id)),
+        ),
+    )
+
+
+def clear_drafts(path: str, user_id: int, chat_id: int) -> None:
+    _run(
+        path,
+        lambda conn: conn.execute(
+            "DELETE FROM pending_drafts WHERE user_id = ? AND chat_id = ?",
+            (int(user_id), int(chat_id)),
+        ),
+    )
+
+
 def update_operation(path: str, op_id: int, op: dict) -> str:
     """Повертає ok | missing | void."""
     _check_accounts(op)
@@ -402,7 +570,14 @@ def update_operation(path: str, op_id: int, op: dict) -> str:
                 from_account = ?,
                 to_account = ?,
                 note = ?,
-                raw_transcript = ?
+                raw_transcript = ?,
+                source = ?,
+                parser_version = ?,
+                confidence = ?,
+                needs_review = ?,
+                review_flags = ?,
+                updated_at = ?,
+                revision = revision + 1
             WHERE id = ?
             """,
             (
@@ -416,6 +591,15 @@ def update_operation(path: str, op_id: int, op: dict) -> str:
                 op.get("to_account"),
                 op.get("note"),
                 op.get("raw_transcript"),
+                op.get("source") if op.get("source") is not None else current.get("source") or "sheets",
+                op.get("parser_version") if op.get("parser_version") is not None else current.get("parser_version") or "legacy",
+                float(op.get("confidence") if op.get("confidence") is not None else current.get("confidence") or 0),
+                1 if (op["needs_review"] if "needs_review" in op else current.get("needs_review")) else 0,
+                json.dumps(
+                    op["review_flags"] if "review_flags" in op else _review_flags_from_row(current),
+                    ensure_ascii=False,
+                ),
+                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 op_id,
             ),
         )
@@ -433,7 +617,14 @@ def void_operation(path: str, op_id: int) -> str:
             return "missing"
         if current["status"] == "void":
             return "already"
-        conn.execute("UPDATE operations SET status = 'void' WHERE id = ?", (op_id,))
+        conn.execute(
+            """
+            UPDATE operations
+            SET status = 'void', updated_at = ?, revision = revision + 1
+            WHERE id = ?
+            """,
+            (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), op_id),
+        )
         return "ok"
 
     return _run(path, write)  # type: ignore[return-value]
@@ -511,3 +702,74 @@ def month_summary(path: str, year: int, month: int) -> dict:
         return summary
 
     return _run(path, read)  # type: ignore[return-value]
+
+
+def month_report(path: str, year: int, month: int) -> dict:
+    """Return the compact monthly view used by Telegram and future dashboards."""
+    start, end = month_bounds(year, month)
+
+    def read(conn: sqlite3.Connection) -> dict:
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT * FROM operations
+                WHERE status = 'confirmed' AND occurred_on >= ? AND occurred_on < ?
+                ORDER BY occurred_on, id
+                """,
+                (start, end),
+            ).fetchall()
+        ]
+        summary = {
+            "count": 0,
+            "expense_cents": 0,
+            "income_cents": 0,
+            "transfer_cents": 0,
+            "expense_by_cat": {},
+            "income_by_cat": {},
+        }
+        largest: list[dict] = []
+        review_count = 0
+        for row in rows:
+            if row["type"] == "opening":
+                continue
+            summary["count"] += 1
+            if int(row.get("needs_review") or 0):
+                review_count += 1
+            amount = int(row["amount_cents"])
+            if row["type"] == "expense":
+                summary["expense_cents"] += amount
+                cat = row["category"] or "other"
+                summary["expense_by_cat"][cat] = summary["expense_by_cat"].get(cat, 0) + amount
+                largest.append(row)
+            elif row["type"] == "income":
+                summary["income_cents"] += amount
+                cat = row["category"] or "other"
+                summary["income_by_cat"][cat] = summary["income_by_cat"].get(cat, 0) + amount
+            elif row["type"] == "transfer":
+                summary["transfer_cents"] += amount
+        largest.sort(key=lambda row: int(row["amount_cents"]), reverse=True)
+        return {
+            **summary,
+            "opening_balances": _balances_before(conn, start),
+            "closing_balances": _balances_before(conn, end),
+            "largest_expenses": largest[:5],
+            "review_count": review_count,
+        }
+
+    return _run(path, read)  # type: ignore[return-value]
+
+
+def _balances_before(conn: sqlite3.Connection, boundary: str) -> dict[str, int]:
+    totals = {key: 0 for key in ACCOUNTS}
+    rows = conn.execute(
+        """
+        SELECT * FROM operations
+        WHERE status = 'confirmed' AND occurred_on < ?
+        ORDER BY occurred_on, id
+        """,
+        (boundary,),
+    ).fetchall()
+    for row in rows:
+        _apply(totals, dict(row))
+    return totals

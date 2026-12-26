@@ -29,7 +29,17 @@ from doctor import evaluate
 from i18n import normalize, t
 from models import ACCOUNTS, ParsedOp, problems
 from nlp_finance import parse_opening, parse_transcript
-from present import account_inline, format_balances, format_missing, format_month, format_preview, format_recent, format_row_short
+from present import (
+    account_inline,
+    format_balances,
+    format_missing,
+    format_month,
+    format_preview,
+    format_recent,
+    format_report,
+    format_review,
+    format_row_short,
+)
 import voice_pipeline
 from voice_pipeline import VoiceError, transcribe_file_id
 
@@ -37,7 +47,10 @@ log = logging.getLogger(__name__)
 
 AWAIT_EDIT = 1
 _locks: dict[int, asyncio.Lock] = {}
-_COMMANDS = ("balance", "month", "recent", "sync", "undo", "void", "edit", "init", "lang", "cancel")
+_COMMANDS = (
+    "balance", "month", "report", "recent", "review", "sync",
+    "undo", "void", "edit", "init", "lang", "cancel",
+)
 _INIT_ACCOUNT_WORDS = {
     "personal_cash": "особисті готівка",
     "personal_bank": "особисті картка",
@@ -225,11 +238,37 @@ def _init_keyboard(lang: str) -> InlineKeyboardMarkup:
     )
 
 
-def _remember(context: ContextTypes.DEFAULT_TYPE, token: str, payload: dict) -> None:
-    bucket: dict = context.user_data.setdefault("pending", {})
-    bucket.clear()
-    bucket[token] = payload
+async def _remember(
+    context: ContextTypes.DEFAULT_TYPE,
+    token: str,
+    payload: dict,
+    *,
+    user_id: int,
+    chat_id: int,
+) -> None:
+    await asyncio.to_thread(
+        db.save_draft,
+        config.DB_PATH,
+        token,
+        user_id,
+        chat_id,
+        payload,
+    )
     context.user_data["active_token"] = token
+
+
+async def _claim_message(update: Update, kind: str) -> bool:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None or message.message_id is None:
+        return True
+    return await asyncio.to_thread(
+        db.claim_message,
+        config.DB_PATH,
+        chat.id,
+        message.message_id,
+        kind,
+    )
 
 
 async def _post_init(app: Application) -> None:
@@ -266,6 +305,12 @@ async def _sync_sheets_loop() -> None:
 
 
 async def _warm_voice() -> None:
+    if config.WHISPER_WARMUP == "auto" and config.OMNIROUTERS_API_KEY and config.OMNIROUTERS_AUDIO_MODEL:
+        log.info("локальний Whisper лишається lazy fallback: основний шлях OmniRouter audio")
+        return
+    if config.WHISPER_WARMUP in {"0", "false", "no", "off"}:
+        log.info("прогрів локального Whisper вимкнено")
+        return
     try:
         await asyncio.to_thread(voice_pipeline.warmup)
     except VoiceError as exc:
@@ -365,6 +410,8 @@ async def cb_init_account(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     context.user_data["init_account"] = account
     context.user_data.setdefault("pending", {}).clear()
     context.user_data.pop("active_token", None)
+    if update.effective_chat:
+        await asyncio.to_thread(db.clear_drafts, config.DB_PATH, update.effective_user.id, update.effective_chat.id)
     await query.edit_message_text(t(lang, "init_enter", account=account_inline(account, lang)))
 
 
@@ -429,6 +476,34 @@ async def cmd_month(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
     summary = await asyncio.to_thread(db.month_summary, config.DB_PATH, year, month)
     await update.message.reply_text(format_month(year, month, summary, lang), reply_markup=_sheet_keyboard(lang))
+
+
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _allowed(update) or update.message is None:
+        return
+    lang = _lang(update)
+    today = config.today()
+    year, month = today.year, today.month
+    if context.args:
+        raw = context.args[0]
+        parts = raw.split("-")
+        if len(parts) != 2 or not all(part.isdigit() for part in parts):
+            await update.message.reply_text(t(lang, "month_format"))
+            return
+        year, month = int(parts[0]), int(parts[1])
+        if not 1 <= month <= 12:
+            await update.message.reply_text(t(lang, "month_range"))
+            return
+    report = await asyncio.to_thread(db.month_report, config.DB_PATH, year, month)
+    await update.message.reply_text(format_report(year, month, report, lang), reply_markup=_sheet_keyboard(lang))
+
+
+async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _allowed(update) or update.message is None:
+        return
+    lang = _lang(update)
+    rows = await asyncio.to_thread(db.review_queue, config.DB_PATH, 20)
+    await update.message.reply_text(format_review(rows, lang), reply_markup=_sheet_keyboard(lang))
 
 
 async def cmd_recent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -499,6 +574,13 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.pop("active_token", None)
     context.user_data.pop("edit_target_id", None)
     context.user_data.pop("init_account", None)
+    if update.effective_chat and update.effective_user:
+        await asyncio.to_thread(
+            db.clear_drafts,
+            config.DB_PATH,
+            update.effective_user.id,
+            update.effective_chat.id,
+        )
     if update.message:
         await update.message.reply_text(t(_lang(update), "cancelled"))
     return ConversationHandler.END
@@ -514,6 +596,7 @@ async def cmd_init(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.user_data.pop("init_account", None)
         context.user_data.setdefault("pending", {}).clear()
         context.user_data.pop("active_token", None)
+        await asyncio.to_thread(db.clear_drafts, config.DB_PATH, update.effective_user.id, update.effective_chat.id)
         await update.message.reply_text(t(lang, "init_choose"), reply_markup=_init_keyboard(lang))
         return
     async with _lock(update.effective_user.id):
@@ -559,13 +642,19 @@ async def cb_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not _allowed(update):
         await query.answer()
         return ConversationHandler.END
-    await query.answer()
     token = (query.data or "").split(":")[-1]
-    pending: dict = context.user_data.get("pending", {})
-    payload = pending.get(token)
+    user = update.effective_user
+    chat = update.effective_chat
+    payload = None
+    if user is not None and chat is not None:
+        payload = await asyncio.to_thread(db.get_draft, config.DB_PATH, token, user.id, chat.id)
     if payload:
+        await query.answer()
         context.user_data["edit_target_id"] = payload.get("edit_target_id")
-        pending.pop(token, None)
+        await asyncio.to_thread(db.delete_draft, config.DB_PATH, token, user.id, chat.id)
+    else:
+        await query.answer(t(_lang(update), "stale"), show_alert=True)
+        return ConversationHandler.END
     try:
         await query.edit_message_reply_markup(reply_markup=None)
     except Exception:
@@ -578,6 +667,8 @@ async def cb_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 async def on_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not _allowed(update) or update.message is None or update.effective_user is None:
         return ConversationHandler.END
+    if not await _claim_message(update, "edit_text"):
+        return ConversationHandler.END
     async with _lock(update.effective_user.id):
         shown = await _propose(update.message, context, update.message.text or "", editing=True, lang=_lang(update))
     return ConversationHandler.END if shown else AWAIT_EDIT
@@ -585,6 +676,8 @@ async def on_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 async def on_edit_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not _allowed(update) or update.message is None or update.message.voice is None or update.effective_user is None:
+        return ConversationHandler.END
+    if not await _claim_message(update, "edit_voice"):
         return ConversationHandler.END
     if not _voice_chat_ok(update):
         return AWAIT_EDIT
@@ -599,6 +692,8 @@ async def on_edit_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update) or update.message is None or update.effective_user is None:
+        return
+    if not await _claim_message(update, "text"):
         return
     text = (update.message.text or "").strip()
     if not text:
@@ -623,6 +718,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update) or update.message is None or update.message.voice is None or update.effective_user is None:
+        return
+    if not await _claim_message(update, "voice"):
         return
     lang = _lang(update)
     if not _voice_chat_ok(update):
@@ -682,6 +779,8 @@ async def _propose(
 ) -> bool:
     context.user_data.setdefault("pending", {}).clear()
     context.user_data.pop("active_token", None)
+    if message.chat and message.from_user:
+        await asyncio.to_thread(db.clear_drafts, config.DB_PATH, message.from_user.id, message.chat.id)
     today = config.today()
     parser = parse_opening if opening else parse_transcript
     op = await asyncio.to_thread(parser, text, today)
@@ -693,10 +792,12 @@ async def _propose(
         await _notify_owner(context, missing, user=message.from_user, chat=message.chat)
         return False
     token = secrets.token_hex(4)
-    _remember(
+    await _remember(
         context,
         token,
         {"op": _pack(op), "edit_target_id": target},
+        user_id=message.from_user.id,
+        chat_id=message.chat.id,
     )
     preview = format_preview(op, today=today, edit_id=target if editing else None, lang=lang)
     await message.reply_text(preview, reply_markup=_keyboard(token, lang))
@@ -729,9 +830,17 @@ async def cb_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lang = _lang(update)
     token = (query.data or "").split(":")[-1]
     async with _lock(update.effective_user.id):
-        pending: dict = context.user_data.get("pending", {})
-        payload = pending.get(token)
-        if not payload or context.user_data.get("active_token") != token:
+        chat = update.effective_chat
+        payload = None
+        if chat is not None:
+            payload = await asyncio.to_thread(
+                db.get_draft,
+                config.DB_PATH,
+                token,
+                update.effective_user.id,
+                chat.id,
+            )
+        if not payload:
             await query.answer(t(lang, "stale"), show_alert=True)
             return
         await query.answer()
@@ -739,7 +848,8 @@ async def cb_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         gaps = problems(op)
         if gaps:
             await query.edit_message_text(format_missing(op.raw_transcript, gaps, lang))
-            pending.pop(token, None)
+            if chat is not None:
+                await asyncio.to_thread(db.delete_draft, config.DB_PATH, token, update.effective_user.id, chat.id)
             context.user_data.pop("active_token", None)
             return
         edit_id = payload.get("edit_target_id")
@@ -750,7 +860,8 @@ async def cb_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     await query.edit_message_text(
                         t(lang, "no_edit_target") if result == "missing" else t(lang, "edit_voided", edit_id=edit_id)
                     )
-                    pending.pop(token, None)
+                    if chat is not None:
+                        await asyncio.to_thread(db.delete_draft, config.DB_PATH, token, update.effective_user.id, chat.id)
                     context.user_data.pop("active_token", None)
                     return
                 saved = await asyncio.to_thread(db.get_operation, config.DB_PATH, int(edit_id))
@@ -762,7 +873,8 @@ async def cb_ok(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             log.exception("запис")
             await query.edit_message_text(t(lang, "save_fail"))
             return
-        pending.pop(token, None)
+        if chat is not None:
+            await asyncio.to_thread(db.delete_draft, config.DB_PATH, token, update.effective_user.id, chat.id)
         context.user_data.pop("active_token", None)
         if context.user_data.get("edit_target_id") == edit_id:
             context.user_data.pop("edit_target_id", None)
@@ -781,13 +893,17 @@ async def cb_no(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update):
         await query.answer()
         return
-    await query.answer()
     token = (query.data or "").split(":")[-1]
-    pending: dict = context.user_data.setdefault("pending", {})
-    if context.user_data.get("active_token") != token:
+    user = update.effective_user
+    chat = update.effective_chat
+    payload = None
+    if user is not None and chat is not None:
+        payload = await asyncio.to_thread(db.get_draft, config.DB_PATH, token, user.id, chat.id)
+    if not payload:
         await query.answer(t(_lang(update), "stale"), show_alert=True)
         return
-    pending.pop(token, None)
+    await query.answer()
+    await asyncio.to_thread(db.delete_draft, config.DB_PATH, token, user.id, chat.id)
     context.user_data.pop("active_token", None)
     context.user_data.pop("edit_target_id", None)
     await query.edit_message_text(t(_lang(update), "cancelled"))
@@ -820,6 +936,17 @@ def build_app(token: str) -> Application:
         Application.builder()
         .token(token)
         .concurrent_updates(True)
+        .connection_pool_size(32)
+        .pool_timeout(10)
+        .connect_timeout(10)
+        .read_timeout(30)
+        .write_timeout(30)
+        .media_write_timeout(60)
+        .get_updates_connection_pool_size(8)
+        .get_updates_pool_timeout(10)
+        .get_updates_connect_timeout(10)
+        .get_updates_read_timeout(60)
+        .get_updates_write_timeout(30)
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
         .build()
@@ -850,7 +977,9 @@ def build_app(token: str) -> Application:
     app.add_handler(CommandHandler("init", cmd_init))
     app.add_handler(CommandHandler("balance", cmd_balance))
     app.add_handler(CommandHandler("month", cmd_month))
+    app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("recent", cmd_recent))
+    app.add_handler(CommandHandler("review", cmd_review))
     app.add_handler(CommandHandler("sync", cmd_sync))
     app.add_handler(CommandHandler("last", cmd_last))
     app.add_handler(CommandHandler("undo", cmd_undo))

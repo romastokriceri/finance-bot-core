@@ -47,6 +47,7 @@ WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "auto").strip().lower()
 WHISPER_BEAM_SIZE = max(1, _int("WHISPER_BEAM_SIZE", 5))
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "auto").strip().lower() or "auto"
 WHISPER_CPU_THREADS = _int("WHISPER_CPU_THREADS", 0)
+WHISPER_WARMUP = os.getenv("WHISPER_WARMUP", "auto").strip().lower() or "auto"
 TZ = os.getenv("TZ", "Europe/Berlin").strip() or "Europe/Berlin"
 DB_PATH = os.getenv("DB_PATH", "data/finance.db").strip() or "data/finance.db"
 
@@ -58,6 +59,10 @@ OMNIROUTERS_TEXT_MODEL = os.getenv("OMNIROUTERS_TEXT_MODEL", "").strip()
 OMNIROUTERS_AUDIO_MODEL = os.getenv("OMNIROUTERS_AUDIO_MODEL", "").strip()
 OMNIROUTERS_AUDIO_PROTOCOL = os.getenv("OMNIROUTERS_AUDIO_PROTOCOL", "transcriptions").strip().lower() or "transcriptions"
 OMNIROUTERS_MODEL_REFRESH_SECONDS = max(30, _int("OMNIROUTERS_MODEL_REFRESH_SECONDS", 300))
+OMNIROUTERS_TEXT_TIMEOUT_SECONDS = max(5, _int("OMNIROUTERS_TEXT_TIMEOUT_SECONDS", 15))
+OMNIROUTERS_AUDIO_TIMEOUT_SECONDS = max(10, _int("OMNIROUTERS_AUDIO_TIMEOUT_SECONDS", 45))
+OMNIROUTERS_RETRIES = max(0, min(2, _int("OMNIROUTERS_RETRIES", 1)))
+OMNIROUTERS_ERROR_COOLDOWN_SECONDS = max(30, _int("OMNIROUTERS_ERROR_COOLDOWN_SECONDS", 120))
 
 GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
 GOOGLE_SHEETS_URL = os.getenv("GOOGLE_SHEETS_URL", "").strip()
@@ -110,8 +115,12 @@ def static_errors() -> list[str]:
         errors.append("SHEET_FIRST_DATA_ROW має бути >= 3: рядок 1 не чіпаємо, рядок 2 — буфер.")
     if WHISPER_LANGUAGE not in {"auto", "uk", "ru", "de", "en", "pl"}:
         errors.append("WHISPER_LANGUAGE має бути auto, uk, ru, de, en або pl.")
+    if WHISPER_WARMUP not in {"auto", "1", "0", "true", "false", "yes", "no", "on", "off"}:
+        errors.append("WHISPER_WARMUP має бути auto або boolean.")
     if OMNIROUTERS_AUDIO_PROTOCOL not in {"transcriptions", "chat"}:
         errors.append("OMNIROUTERS_AUDIO_PROTOCOL має бути transcriptions або chat.")
+    if OMNIROUTERS_TEXT_TIMEOUT_SECONDS >= 60:
+        errors.append("OMNIROUTERS_TEXT_TIMEOUT_SECONDS має бути менше 60 секунд для швидкого fallback.")
     try:
         zone()
     except Exception:

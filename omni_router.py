@@ -15,6 +15,8 @@ import config
 log = logging.getLogger(__name__)
 
 _models_cache: tuple[float, set[str]] | None = None
+_models_error_until = 0.0
+_models_error_message = ""
 
 
 class OmniRouterError(RuntimeError):
@@ -29,39 +31,59 @@ def _url(path: str) -> str:
     return f"{config.OMNIROUTERS_BASE_URL.rstrip('/')}/{path.lstrip('/')}"
 
 
-def _request_json(path: str, *, payload: dict | None = None, timeout: int = 30) -> dict:
+def _request_json(path: str, *, payload: dict | None = None, timeout: int = 30, retries: int | None = None) -> dict:
     body = json.dumps(payload).encode() if payload is not None else None
     headers = {
         "Authorization": f"Bearer {config.OMNIROUTERS_API_KEY}",
         "Content-Type": "application/json",
     }
-    request = urllib.request.Request(_url(path), data=body, headers=headers, method="POST" if body else "GET")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            result = json.loads(response.read().decode())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:500]
-        raise OmniRouterError(f"OmniRouters {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise OmniRouterError(f"OmniRouters недоступний: {exc}") from exc
-    if not isinstance(result, dict):
-        raise OmniRouterError("OmniRouters повернув не JSON-об'єкт.")
-    return result
+    attempts = config.OMNIROUTERS_RETRIES if retries is None else max(0, retries)
+    retryable_statuses = {408, 425, 429, 500, 502, 503, 504}
+    for attempt in range(attempts + 1):
+        request = urllib.request.Request(
+            _url(path), data=body, headers=headers, method="POST" if body else "GET"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode())
+            if not isinstance(result, dict):
+                raise OmniRouterError("OmniRouters повернув не JSON-об'єкт.")
+            return result
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:500]
+            if exc.code not in retryable_statuses or attempt >= attempts:
+                raise OmniRouterError(f"OmniRouters {exc.code}: {detail}") from exc
+            log.warning("OmniRouters %s на %s, повтор %s/%s", exc.code, path, attempt + 1, attempts)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            if attempt >= attempts:
+                raise OmniRouterError(f"OmniRouters недоступний: {exc}") from exc
+            log.warning("OmniRouters помилка на %s, повтор %s/%s: %s", path, attempt + 1, attempts, exc)
+        time.sleep(0.35 * (attempt + 1))
+    raise OmniRouterError("OmniRouters не відповів.")
 
 
 def available_models(*, force: bool = False) -> set[str]:
-    global _models_cache
+    global _models_cache, _models_error_until, _models_error_message
     now = time.monotonic()
     if not force and _models_cache is not None and now - _models_cache[0] < config.OMNIROUTERS_MODEL_REFRESH_SECONDS:
         return set(_models_cache[1])
-    payload = _request_json("/models", timeout=15)
-    rows = payload.get("data")
-    if not isinstance(rows, list):
-        raise OmniRouterError("OmniRouters /models не містить списку data.")
-    model_ids = {str(row.get("id")) for row in rows if isinstance(row, dict) and row.get("id")}
-    _models_cache = (now, model_ids)
-    log.info("OmniRouters: доступно моделей %s", len(model_ids))
-    return set(model_ids)
+    if not force and now < _models_error_until:
+        raise OmniRouterError(_models_error_message or "OmniRouters тимчасово вимкнено після помилки.")
+    try:
+        payload = _request_json("/models", timeout=min(config.OMNIROUTERS_TEXT_TIMEOUT_SECONDS, 10))
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            raise OmniRouterError("OmniRouters /models не містить списку data.")
+        model_ids = {str(row.get("id")) for row in rows if isinstance(row, dict) and row.get("id")}
+        _models_cache = (now, model_ids)
+        _models_error_until = 0.0
+        _models_error_message = ""
+        log.info("OmniRouters: доступно моделей %s", len(model_ids))
+        return set(model_ids)
+    except OmniRouterError as exc:
+        _models_error_message = str(exc)
+        _models_error_until = now + config.OMNIROUTERS_ERROR_COOLDOWN_SECONDS
+        raise
 
 
 def require_model(model: str) -> None:
@@ -75,8 +97,13 @@ def chat_completion(model: str, messages: list[dict], *, temperature: float = 0.
     require_model(model)
     return _request_json(
         "/chat/completions",
-        payload={"model": model, "temperature": temperature, "messages": messages},
-        timeout=30,
+        payload={
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": 300,
+            "messages": messages,
+        },
+        timeout=config.OMNIROUTERS_TEXT_TIMEOUT_SECONDS,
     )
 
 
@@ -123,7 +150,7 @@ def transcribe(model: str, path: str, *, language: str | None, prompt: str) -> s
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
+        with urllib.request.urlopen(request, timeout=config.OMNIROUTERS_AUDIO_TIMEOUT_SECONDS) as response:
             result = json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:500]
@@ -156,7 +183,7 @@ def audio_chat(model: str, path: str, *, prompt: str) -> str:
                 }
             ],
         },
-        timeout=45,
+        timeout=config.OMNIROUTERS_AUDIO_TIMEOUT_SECONDS,
     )
     content = payload.get("choices", [{}])[0].get("message", {}).get("content", "")
     if isinstance(content, list):

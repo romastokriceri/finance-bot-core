@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 
 from i18n import month_name, problem_text, t
-from models import ACCOUNTS, CATEGORIES, ParsedOp
+from models import ACCOUNTS, CATEGORIES, ParsedOp, review_flags
 
 TYPE_HEAD = {
     "expense": "🔴 Витрата",
@@ -81,7 +82,7 @@ def format_preview(
         lines.append(t(lang, "edit_of", edit_id=edit_id))
     if op.note:
         lines.append(op.note)
-    if op.confidence < 0.7:
+    if review_flags(op):
         lines.append(t(lang, "check_fields"))
     if op.raw_transcript:
         lines.append(f"🗣 {op.raw_transcript[:300]}")
@@ -121,6 +122,54 @@ def format_month(year: int, month: int, summary: dict, lang: str = "uk") -> str:
     return "\n".join(lines)
 
 
+def format_report(year: int, month: int, report: dict, lang: str = "uk") -> str:
+    title = f"{month_name(lang, month)} {year}"
+    if report["count"] == 0 and not any(report.get("closing_balances", {}).values()):
+        return f"{title}\n{t(lang, 'no_ops')}"
+    lines = [
+        title,
+        t(lang, "spent", money=format_money(report["expense_cents"])),
+        t(lang, "earned", money=format_money(report["income_cents"])),
+        t(lang, "delta", money=format_money(report["income_cents"] - report["expense_cents"])),
+        t(lang, "transfers", money=format_money(report["transfer_cents"])),
+        "",
+        t(lang, "report_start"),
+    ]
+    lines.extend(_account_totals(report.get("opening_balances", {}), lang))
+    lines.extend(["", t(lang, "report_end")])
+    lines.extend(_account_totals(report.get("closing_balances", {}), lang))
+    lines.extend(_category_block(t(lang, "spent_by"), report["expense_by_cat"], lang))
+    largest = report.get("largest_expenses") or []
+    if largest:
+        lines.extend(["", t(lang, "largest_expenses")])
+        lines.extend(f"{format_row_short(row, lang)}" for row in largest)
+    review_count = int(report.get("review_count") or 0)
+    lines.extend(["", t(lang, "review_count", count=review_count)])
+    if review_count:
+        lines.append(t(lang, "report_review_hint"))
+    return "\n".join(lines)
+
+
+def format_review(rows: list[dict], lang: str = "uk") -> str:
+    if not rows:
+        return t(lang, "review_empty")
+    lines = [t(lang, "review_head")]
+    flag_labels = {
+        "low_confidence": t(lang, "review_low_confidence"),
+        "other_category": t(lang, "review_other_category"),
+    }
+    for row in rows:
+        raw_flags = row.get("review_flags") or "[]"
+        try:
+            flags = json.loads(raw_flags) if isinstance(raw_flags, str) else raw_flags
+        except (TypeError, json.JSONDecodeError):
+            flags = []
+        labels = [flag_labels.get(str(flag), str(flag)) for flag in flags or []]
+        suffix = f" — {', '.join(labels)}" if labels else ""
+        lines.append(f"{format_row_short(row, lang)}{suffix}")
+    return "\n".join(lines)
+
+
 def _category_block(title: str, buckets: dict[str, int], lang: str = "uk") -> list[str]:
     if not buckets:
         return []
@@ -128,6 +177,13 @@ def _category_block(title: str, buckets: dict[str, int], lang: str = "uk") -> li
     for category_id, cents in sorted(buckets.items(), key=lambda item: (-item[1], item[0])):
         label = category_inline(category_id, lang) or category_id
         lines.append(f"{label} — {format_money(cents)}")
+    return lines
+
+
+def _account_totals(totals: dict[str, int], lang: str) -> list[str]:
+    lines = []
+    for account_id in ACCOUNTS:
+        lines.append(f"{account_inline(account_id, lang)} — {format_money(totals.get(account_id, 0))}")
     return lines
 
 

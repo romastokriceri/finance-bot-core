@@ -14,8 +14,8 @@ import sheets_sync
 import voice_pipeline
 from doctor import evaluate
 from models import ParsedOp, problems
-from nlp_finance import extract_json, parse_heuristic, parse_opening, parse_transcript, parsed_from_llm_json
-from present import format_balances, format_money, format_month, format_preview, format_sheet_date
+from nlp_finance import FINANCE_LEXICON, extract_json, parse_heuristic, parse_opening, parse_transcript, parsed_from_llm_json
+from present import format_balances, format_money, format_month, format_preview, format_report, format_review, format_sheet_date
 from voice_pipeline import cpu_threads, ffmpeg_cmd, resolve_compute_type, resolve_device
 
 
@@ -203,6 +203,41 @@ def test_llm_payload_and_fallback(monkeypatch):
     assert payload.occurred_on == date(2026, 9, 27)
     assert payload.note == "заправка"
 
+
+def test_standard_phrase_uses_local_fast_path(monkeypatch):
+    monkeypatch.setattr(config, "OMNIROUTERS_API_KEY", "configured")
+    monkeypatch.setattr(config, "OMNIROUTERS_TEXT_MODEL", "gemini-2.5-flash")
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("standard phrase must not call OmniRouters")
+
+    monkeypatch.setattr(omni_router, "chat_completion", fail_if_called)
+    op = parse_transcript("расход 70 евро топливо личные наличные", TODAY)
+    assert op.type == "expense"
+    assert op.account == "personal_cash"
+    assert op.amount_cents == 7000
+    assert "income" in FINANCE_LEXICON
+
+
+def test_omnirouters_error_cooldown(monkeypatch):
+    monkeypatch.setattr(config, "OMNIROUTERS_MODEL_REFRESH_SECONDS", 300)
+    monkeypatch.setattr(config, "OMNIROUTERS_ERROR_COOLDOWN_SECONDS", 120)
+    monkeypatch.setattr(omni_router, "_models_cache", None)
+    monkeypatch.setattr(omni_router, "_models_error_until", 0.0)
+    monkeypatch.setattr(omni_router, "_models_error_message", "")
+    calls = {"count": 0}
+
+    def fail_catalog(path, **kwargs):
+        calls["count"] += 1
+        raise omni_router.OmniRouterError("401 invalid")
+
+    monkeypatch.setattr(omni_router, "_request_json", fail_catalog)
+    with pytest.raises(omni_router.OmniRouterError):
+        omni_router.available_models(force=True)
+    with pytest.raises(omni_router.OmniRouterError):
+        omni_router.available_models()
+    assert calls["count"] == 1
+
     fenced = extract_json('```json\n{"type": "income", "amount": 5}\n```')
     assert fenced["type"] == "income"
 
@@ -286,6 +321,46 @@ def test_update_replaces_amount(tmp_path):
     assert db.get_operation(path, saved["id"])["amount_cents"] == 8000
     assert db.balances(path)["personal_cash"] == -8000
     assert db.last_confirmed(path)["id"] == saved["id"]
+
+
+def test_audit_metadata_review_queue_and_month_report(tmp_path):
+    path = str(tmp_path / "finance.db")
+    saved = db.add_operation(
+        path,
+        _op(
+            amount_cents=12_500,
+            category="other",
+            confidence=0.4,
+            needs_review=True,
+            review_flags=["low_confidence", "other_category"],
+            parser_version="test-parser",
+        ),
+    )
+    assert saved["needs_review"] == 1
+    assert saved["parser_version"] == "test-parser"
+    assert db.review_queue(path)[0]["id"] == saved["id"]
+    report = db.month_report(path, 2026, 9)
+    assert report["expense_cents"] == 12_500
+    assert report["closing_balances"]["personal_cash"] == -12_500
+    assert report["review_count"] == 1
+    assert "Потребують перевірки: 1" in format_report(2026, 9, report)
+    assert "низька впевненість" in format_review(db.review_queue(path))
+
+
+def test_processed_messages_and_persistent_drafts(tmp_path):
+    path = str(tmp_path / "finance.db")
+    assert db.claim_message(path, 7, 42, "voice") is True
+    assert db.claim_message(path, 7, 42, "voice") is False
+    assert db.claim_message(path, 7, 42, "text") is True
+
+    payload = {"op": {"type": "expense"}, "edit_target_id": None}
+    db.save_draft(path, "abc", 7, 77, payload)
+    assert db.get_draft(path, "abc", 7, 77) == payload
+    db.save_draft(path, "def", 7, 77, {"new": True})
+    assert db.get_draft(path, "abc", 7, 77) is None
+    assert db.get_draft(path, "def", 7, 77) == {"new": True}
+    db.delete_draft(path, "def", 7, 77)
+    assert db.get_draft(path, "def", 7, 77) is None
 
 
 def test_db_rejects_bad_transfer(tmp_path):

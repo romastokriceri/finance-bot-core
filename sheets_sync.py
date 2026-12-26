@@ -94,6 +94,7 @@ def operation_from_sheet(raw: dict[str, str], current: dict[str, Any]) -> dict[s
         "to_account": to_account if kind == "transfer" else None,
         "note": _text(raw.get("Note")),
         "raw_transcript": _text(raw.get("Transcript")),
+        "source": "sheets",
         "status": status,
     }
 
